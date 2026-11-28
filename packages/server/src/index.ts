@@ -1603,7 +1603,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
 
-    res.sendFile(absolutePath);
+    // The path already passed the project boundary check; a project under a
+    // dot directory (~/.claude) must still serve its files.
+    res.sendFile(absolutePath, { dotfiles: "allow" });
   });
 
   app.post("/api/assets", (req, res) => {
@@ -1782,7 +1784,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   app.use(express.static(staticDirPath));
 
   app.get("/{*splat}", (_req, res) => {
-    res.sendFile(path.join(staticDirPath, "index.html"));
+    // Why: with an absolute path, send() refuses one with a dot segment and
+    // answers 404; the fork installs under ~/.local. A root keeps the check to
+    // the file name only.
+    res.sendFile("index.html", { root: staticDirPath });
   });
 
   return { app, port, dispose: () => tabWindows.dispose() };
