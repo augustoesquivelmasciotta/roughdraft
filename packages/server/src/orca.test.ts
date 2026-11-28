@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   closeOrcaTabShowing,
   isSameRoughdraftDocument,
@@ -58,6 +58,33 @@ describe("resolveOrcaTarget", () => {
       command: "orca",
       worktree: `id:${WORKTREE_ID}`,
     });
+  });
+
+  it("targets the chat session's worktree inside an Orca chat", () => {
+    // Orca chat sessions export no ORCA_WORKTREE_ID or TERM_PROGRAM, so the
+    // worktree comes from `orca worktree current` in the session's directory.
+    const lookups: string[] = [];
+    const target = resolveOrcaTarget(
+      { ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "s1" },
+      (command) => {
+        lookups.push(command);
+        return WORKTREE_ID;
+      },
+    );
+    expect(target).toEqual({ command: "orca", worktree: `id:${WORKTREE_ID}` });
+    expect(lookups).toEqual(["orca"]);
+  });
+
+  it("keeps an Orca chat inside Orca when the worktree lookup fails", () => {
+    expect(
+      resolveOrcaTarget({ ORCA_AGENT_SESSION_ID: "s1" }, () => null),
+    ).toEqual({ command: "orca", worktree: null });
+  });
+
+  it("does not look the worktree up outside Orca", () => {
+    const lookup = vi.fn(() => WORKTREE_ID);
+    expect(resolveOrcaTarget({ TERM_PROGRAM: "iTerm.app" }, lookup)).toBeNull();
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it("returns null outside Orca", () => {

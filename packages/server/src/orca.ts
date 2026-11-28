@@ -13,7 +13,7 @@
  * takes focus on its own; `tab switch --focus` is what surfaces it, and Orca
  * only does that when the user is already looking at that worktree.
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 export interface OrcaCommandResult {
   exitCode: number | null;
@@ -65,24 +65,51 @@ const CREATE_TIMEOUT_MS = 30_000;
 /**
  * Where `roughdraft open` should put an Orca tab, or null to keep using the
  * regular browser. Orca exports `ORCA_WORKTREE_ID` (`<repoId>::<path>`) in its
- * terminals, and agents launched there inherit it.
+ * terminals, and agents launched there inherit it. An Orca chat session
+ * exports neither that nor `TERM_PROGRAM`, only its session variables, so its
+ * worktree comes from `orca worktree current` in the current directory.
  */
-export function resolveOrcaTarget(env: NodeJS.ProcessEnv): OrcaTarget | null {
+export function resolveOrcaTarget(
+  env: NodeJS.ProcessEnv,
+  lookupWorktree: (command: string) => string | null = lookupCurrentWorktree,
+): OrcaTarget | null {
   const preference = env.ROUGHDRAFT_ORCA?.trim();
   if (preference === "0") return null;
 
-  const worktreeId = env.ORCA_WORKTREE_ID?.trim();
+  const command = env.ORCA_CLI_COMMAND?.trim() || "orca";
+  let worktreeId = env.ORCA_WORKTREE_ID?.trim() || null;
+  const inOrcaChat =
+    env.ORCA_STRUCTURED_SESSION?.trim() === "1" ||
+    Boolean(env.ORCA_AGENT_SESSION_ID?.trim()) ||
+    Boolean(env.ORCA_TERMINAL_HANDLE?.trim());
   const insideOrca =
     Boolean(worktreeId) ||
+    inOrcaChat ||
     Boolean(env.ORCA_WORKSPACE_ID?.trim()) ||
     env.TERM_PROGRAM === "Orca";
   if (!insideOrca && preference !== "1") return null;
 
+  if (!worktreeId && inOrcaChat) worktreeId = lookupWorktree(command);
+
   return {
     // Why: Orca's managed WSL shells name the CLI `orca-ide`, not `orca`.
-    command: env.ORCA_CLI_COMMAND?.trim() || "orca",
+    command,
     worktree: worktreeId ? `id:${worktreeId}` : null,
   };
+}
+
+function lookupCurrentWorktree(command: string): string | null {
+  try {
+    const stdout = execFileSync(command, ["worktree", "current", "--json"], {
+      timeout: 5_000,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const id = JSON.parse(stdout)?.result?.worktree?.id;
+    return typeof id === "string" && id.length > 0 ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 function documentIdentity(url: string): string | null {

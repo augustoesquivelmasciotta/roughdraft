@@ -24,6 +24,21 @@ describe("createApp", () => {
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
 
+  it("serves the app for client routes when installed under a dot directory", async () => {
+    // The fork installs under ~/.local; send() refuses an absolute path with a
+    // dot segment, so /tabs, /preview and the rest answered 404.
+    const staticDir = path.join(projectDir, ".local", "dist");
+    fs.mkdirSync(staticDir, { recursive: true });
+    fs.writeFileSync(path.join(staticDir, "index.html"), "<html>app</html>");
+    const { app } = createApp({ homeDir, staticDirPath: staticDir });
+
+    for (const route of ["/tabs?window=w1", "/preview", "/anything"]) {
+      const response = await request(app).get(route);
+      expect(response.status, route).toBe(200);
+      expect(response.text).toContain("app");
+    }
+  });
+
   it("creates a markdown page on disk", async () => {
     const { app } = createApp({
       homeDir,
@@ -1260,6 +1275,20 @@ describe("createApp", () => {
       expect(response.status).toBe(400);
       expect(orca.calls).toEqual([]);
     });
+  });
+
+  it("serves a local file of a project that lives under a dot directory", async () => {
+    // Review documents live in ~/.claude/revisiones; their images must load.
+    const dotProject = path.join(projectDir, ".claude");
+    fs.mkdirSync(dotProject, { recursive: true });
+    fs.writeFileSync(path.join(dotProject, "image.txt"), "dot asset\n");
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+    const response = await request(app)
+      .get("/api/files")
+      .query({ projectPath: dotProject, path: "image.txt" });
+    expect(response.status).toBe(200);
+    expect(response.text).toBe("dot asset\n");
   });
 
   it("serves local files and stores uploaded assets inside the project", async () => {
