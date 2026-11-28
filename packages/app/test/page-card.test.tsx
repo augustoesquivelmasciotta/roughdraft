@@ -278,6 +278,7 @@ type PageCardTestOptions = Partial<{
   selected: boolean;
   focusRequestKey: string | null;
   saveBlocked: boolean;
+  onOpenThreadCountChange: (count: number) => void;
 }>;
 
 type RenderedPageCard = {
@@ -325,6 +326,7 @@ async function renderPageCard(
       saveController = controller;
     },
     saveBlocked: options.saveBlocked ?? false,
+    onOpenThreadCountChange: options.onOpenThreadCountChange,
   } as const;
 
   const render = async () => {
@@ -2458,5 +2460,152 @@ describe("PageCard editor integration", () => {
     expect(rendered.getEditor()).toBe(initialEditor);
     expect(getEditable(rendered.container)).toBe(initialEditable);
     expect(rendered.getEditor().getText()).toContain("Heading");
+  });
+
+  describe("hidden agent replies", () => {
+    const stamp = '"2026-05-24T10:45:00.000Z"';
+    const baseDoc = [
+      "# Review",
+      "Please revisit {==this claim==}{>>Needs a source.<<}{#c1}.",
+      "",
+      "---",
+      "comments:",
+      "  c1:",
+      "    by: Nora",
+      `    at: ${stamp}`,
+      "",
+    ].join("\n");
+    const withReply = (by: string) =>
+      [
+        baseDoc,
+        "  c2:",
+        "    body: I can soften this.",
+        `    by: ${by}`,
+        '    at: "2026-05-24T10:46:00.000Z"',
+        "    re: c1",
+        "",
+      ].join("\n");
+    const withAgentRoot = [
+      "# Review",
+      "Please revisit {==this claim==}{>>Needs a source.<<}{#c1}.",
+      "Also {==this other claim==}{>>Check this too.<<}{#c3}.",
+      "",
+      "---",
+      "comments:",
+      "  c1:",
+      "    by: Nora",
+      `    at: ${stamp}`,
+      "  c3:",
+      "    by: AI",
+      '    at: "2026-05-24T10:47:00.000Z"',
+      "",
+    ].join("\n");
+    const page = (content: string): Page => ({
+      id: "doc-hidden-agent-1",
+      title: "Doc Hidden Agent 1",
+      content,
+    });
+
+    it("keeps an agent reply that arrives from disk out of the rail until the page reloads", async () => {
+      const rendered = await renderPageCard({ page: page(baseDoc) });
+      await flushAnimationFrame();
+      expect(
+        queryByTestId(rendered.container, "comment-rail-c1"),
+      ).not.toBeNull();
+
+      await rendered.rerender({ page: page(withReply("AI")) });
+      await flushReact();
+      await flushAnimationFrame();
+
+      expect(
+        queryByTestId(rendered.container, "comment-rail-c1"),
+      ).not.toBeNull();
+      expect(queryByTestId(rendered.container, "comment-rail-c2")).toBeNull();
+    });
+
+    it("still shows a reply the user wrote when it arrives from disk", async () => {
+      const rendered = await renderPageCard({ page: page(baseDoc) });
+      await flushAnimationFrame();
+
+      await rendered.rerender({ page: page(withReply("Nora")) });
+      await flushReact();
+      await flushAnimationFrame();
+
+      expect(
+        queryByTestId(rendered.container, "comment-rail-c2"),
+      ).not.toBeNull();
+    });
+
+    it("shows the agent reply on a fresh mount of the same content", async () => {
+      const rendered = await renderPageCard({ page: page(withReply("AI")) });
+      await flushAnimationFrame();
+
+      expect(
+        queryByTestId(rendered.container, "comment-rail-c2"),
+      ).not.toBeNull();
+    });
+
+    it("keeps an agent reply that was hidden in the next save", async () => {
+      const rendered = await renderPageCard({ page: page(baseDoc) });
+      await flushAnimationFrame();
+      await rendered.rerender({ page: page(withReply("AI")) });
+      await flushReact();
+
+      vi.useFakeTimers();
+      await insertTextAtEnd(rendered.getEditor(), " updated");
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+        await Promise.resolve();
+      });
+
+      const saved = String(rendered.onSave.mock.calls[0]?.[1]);
+      expect(saved).toContain("body: I can soften this.");
+      expect(saved).toContain("by: AI");
+      expect(saved).toContain("re: c1");
+    });
+
+    it("hides a new agent comment's highlight and leaves it out of the open count", async () => {
+      const onOpenThreadCountChange = vi.fn();
+      const rendered = await renderPageCard({
+        page: page(baseDoc),
+        onOpenThreadCountChange,
+      });
+      await flushAnimationFrame();
+      expect(onOpenThreadCountChange).toHaveBeenLastCalledWith(1);
+
+      await rendered.rerender({ page: page(withAgentRoot) });
+      await flushReact();
+      await flushAnimationFrame();
+
+      expect(queryByTestId(rendered.container, "comment-rail-c3")).toBeNull();
+      expect(onOpenThreadCountChange).toHaveBeenLastCalledWith(1);
+      expect(
+        rendered.container.querySelectorAll(
+          '[data-testid="comment-decoration"]',
+        ),
+      ).toHaveLength(1);
+      expect(getEditable(rendered.container).textContent).toContain(
+        "this other claim",
+      );
+    });
+
+    it("counts and shows the same agent comment after a reload", async () => {
+      const onOpenThreadCountChange = vi.fn();
+      const rendered = await renderPageCard({
+        page: page(withAgentRoot),
+        onOpenThreadCountChange,
+      });
+      await flushAnimationFrame();
+
+      expect(
+        queryByTestId(rendered.container, "comment-rail-c3"),
+      ).not.toBeNull();
+      expect(onOpenThreadCountChange).toHaveBeenLastCalledWith(2);
+      expect(
+        rendered.container.querySelectorAll(
+          '[data-testid="comment-decoration"]',
+        ),
+      ).toHaveLength(2);
+    });
   });
 });

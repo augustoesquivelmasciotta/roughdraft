@@ -193,7 +193,7 @@ test.describe("tab window, change highlighting and live comments", () => {
     expect(saved).toContain("A brand new fourth paragraph was added");
   });
 
-  test("delivers a live comment to the watch and shows an agent reply without a reload", async ({
+  test("delivers a live comment to the watch and shows the agent reply only after a reload", async ({
     page,
     request,
   }) => {
@@ -244,6 +244,13 @@ test.describe("tab window, change highlighting and live comments", () => {
     });
     expect(reply.parentId).toBe("c1");
 
+    // The user asked to see replies only after Cmd+R, never by themselves.
+    const rail = page.getByTestId("document-review-rail");
+    await page.waitForTimeout(2_000);
+    await expect(rail).not.toContainText("Reworded it in the next paragraph.");
+    await expect(rail).toContainText(commentText);
+
+    await page.reload();
     await expect(page.getByTestId("document-review-rail")).toContainText(
       "Reworded it in the next paragraph.",
     );

@@ -601,11 +601,16 @@ const CriticChange = Mark.create({
 });
 
 interface CommentHighlightMeta {
-  selectedCommentId: string | null;
-  hoveredCommentId: string | null;
+  selectedCommentId?: string | null;
+  hoveredCommentId?: string | null;
+  /** Comments whose anchors get no highlight (agent comments kept out of sight). */
+  hiddenCommentIds?: ReadonlySet<string>;
 }
 
-interface CommentHighlightPluginState extends CommentHighlightMeta {
+interface CommentHighlightPluginState {
+  selectedCommentId: string | null;
+  hoveredCommentId: string | null;
+  hiddenCommentIds: ReadonlySet<string>;
   decorations: DecorationSet;
 }
 
@@ -627,6 +632,7 @@ function createCommentHighlightDecorations(
   doc: ProseMirrorNode,
   selectedCommentId: string | null,
   hoveredCommentId: string | null,
+  hiddenCommentIds: ReadonlySet<string>,
 ) {
   const commentMarkType = doc.type.schema.marks.commentRef;
   const changeMarkType = doc.type.schema.marks.criticChange;
@@ -650,6 +656,7 @@ function createCommentHighlightDecorations(
     ];
 
     if (commentIds.length === 0) return;
+    if (commentIds.every((id) => hiddenCommentIds.has(id))) return;
 
     const isSelected =
       !!selectedCommentId && commentIds.includes(selectedCommentId);
@@ -696,10 +703,12 @@ const CommentHighlight = Extension.create({
           init: (_, state) => ({
             selectedCommentId: null,
             hoveredCommentId: null,
+            hiddenCommentIds: new Set<string>(),
             decorations: createCommentHighlightDecorations(
               state.doc,
               null,
               null,
+              new Set<string>(),
             ),
           }),
           apply: (tr, pluginState) => {
@@ -712,21 +721,25 @@ const CommentHighlight = Extension.create({
             }
 
             const selectedCommentId =
-              meta !== undefined
+              meta?.selectedCommentId !== undefined
                 ? meta.selectedCommentId
                 : pluginState.selectedCommentId;
             const hoveredCommentId =
-              meta !== undefined
+              meta?.hoveredCommentId !== undefined
                 ? meta.hoveredCommentId
                 : pluginState.hoveredCommentId;
+            const hiddenCommentIds =
+              meta?.hiddenCommentIds ?? pluginState.hiddenCommentIds;
 
             return {
               selectedCommentId,
               hoveredCommentId,
+              hiddenCommentIds,
               decorations: createCommentHighlightDecorations(
                 tr.doc,
                 selectedCommentId,
                 hoveredCommentId,
+                hiddenCommentIds,
               ),
             };
           },

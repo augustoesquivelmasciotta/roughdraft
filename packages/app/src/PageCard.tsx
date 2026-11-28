@@ -9,6 +9,7 @@ import {
   type SetStateAction,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,6 +31,7 @@ import {
   editorStateToCriticMarkdown,
   getApprovedThreadRootIds,
   getCommentDescendantIds,
+  getCriticMarkdownCommentIds,
   getSuggestionThreadCommentIds,
   type PendingReviewDecisions,
 } from "./critic-markup";
@@ -60,6 +62,7 @@ import { toHtml } from "./markdown";
 import {
   buildReviewNavigationTargets,
   findAdjacentNavigationTarget,
+  getHiddenAgentCommentIds,
   getNewCommentIds,
   getReviewNavigationShortcutDirection,
   type ReviewNavigationFilter,
@@ -158,6 +161,11 @@ interface RichTextEditorSurfaceProps {
   layout: "default" | "embedded-demo";
   focusRequestKey: string | null;
   sourceMarkdown: string;
+  /**
+   * Ids of the comments the page had when it loaded. Agent comments that are
+   * not among them stay hidden until the next load.
+   */
+  loadedCommentIds: ReadonlySet<string>;
   onMarkdownChange: (markdown: string) => void;
   interactionMode: DocumentInteractionMode;
   backend: StorageBackend;
@@ -784,6 +792,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   layout,
   focusRequestKey,
   sourceMarkdown,
+  loadedCommentIds,
   onMarkdownChange,
   interactionMode,
   backend,
@@ -849,6 +858,27 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   const [comments, setComments] = useState<Map<string, CriticComment>>(
     () => parsedContent.comments,
   );
+  // Agent comments that arrived after the page loaded are in `comments` (so
+  // every save keeps them) but not on screen until the page is reloaded.
+  const hiddenCommentIds = useMemo(
+    () => getHiddenAgentCommentIds(comments.values(), loadedCommentIds),
+    [comments, loadedCommentIds],
+  );
+  const visibleComments = useMemo(() => {
+    if (hiddenCommentIds.size === 0) return comments;
+    return new Map(
+      [...comments].filter(([commentId]) => !hiddenCommentIds.has(commentId)),
+    );
+  }, [comments, hiddenCommentIds]);
+  const visibleCriticChanges = useMemo(() => {
+    if (hiddenCommentIds.size === 0) return criticChanges;
+    return criticChanges.map((change) => ({
+      ...change,
+      commentIds: change.commentIds.filter(
+        (commentId) => !hiddenCommentIds.has(commentId),
+      ),
+    }));
+  }, [criticChanges, hiddenCommentIds]);
   const frontmatterRef = useRef<string | null>(parsedContent.frontmatter);
   const endmatterRef = useRef<string | null>(parsedContent.endmatter);
   const sourceRef = useRef<CriticDocumentSource | null>(parsedContent.source);
@@ -878,9 +908,9 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   useEffect(() => {
     onCommentRailPresenceChange?.(
-      comments.size > 0 || criticChanges.length > 0,
+      visibleComments.size > 0 || criticChanges.length > 0,
     );
-  }, [comments.size, criticChanges.length, onCommentRailPresenceChange]);
+  }, [visibleComments.size, criticChanges.length, onCommentRailPresenceChange]);
 
   const emitMarkdownChange = useCallback(
     (doc?: JSONContent, nextComments?: Map<string, CriticComment>) => {
@@ -1461,13 +1491,22 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     editor?.setEditable(interactionMode !== "viewing", false);
   }, [editor, interactionMode]);
 
-  const activeCommentIds =
+  const selectionCommentIds =
     useEditorState({
       editor,
       selector: ({ editor: currentEditor }) =>
         getSelectionCommentIds(currentEditor),
       equalityFn: areCommentIdListsEqual,
     }) ?? [];
+  const activeCommentIds = useMemo(
+    () =>
+      hiddenCommentIds.size === 0
+        ? selectionCommentIds
+        : selectionCommentIds.filter(
+            (commentId) => !hiddenCommentIds.has(commentId),
+          ),
+    [hiddenCommentIds, selectionCommentIds],
+  );
   const activeChangeIds =
     useEditorState({
       editor,
@@ -1476,13 +1515,27 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       equalityFn: areCommentIdListsEqual,
     }) ?? [];
 
-  const { commentGroups, contentHeight, measureLayout } =
-    useCommentAnchorLayout(editor, comments.size > 0);
+  const {
+    commentGroups: measuredCommentGroups,
+    contentHeight,
+    measureLayout,
+  } = useCommentAnchorLayout(editor, visibleComments.size > 0);
+  const commentGroups = useMemo(() => {
+    if (hiddenCommentIds.size === 0) return measuredCommentGroups;
+    return measuredCommentGroups
+      .map((group) => ({
+        ...group,
+        commentIds: group.commentIds.filter(
+          (commentId) => !hiddenCommentIds.has(commentId),
+        ),
+      }))
+      .filter((group) => group.commentIds.length > 0);
+  }, [hiddenCommentIds, measuredCommentGroups]);
 
   // Document-level comments (for example overall handoff comments) have no
   // highlight; show their threads at the top of the rail.
   const railCommentGroups = useMemo<CommentGroupAnchor[]>(() => {
-    const documentRootIds = [...comments.values()]
+    const documentRootIds = [...visibleComments.values()]
       .filter((comment) => comment.scope === "document")
       .map((comment) => comment.id);
     if (documentRootIds.length === 0) return commentGroups;
@@ -1496,11 +1549,11 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       },
       ...commentGroups,
     ];
-  }, [commentGroups, comments]);
+  }, [commentGroups, visibleComments]);
 
   const newCommentIds = useMemo(
-    () => getNewCommentIds(comments.values(), lastHandoffAt),
-    [comments, lastHandoffAt],
+    () => getNewCommentIds(visibleComments.values(), lastHandoffAt),
+    [visibleComments, lastHandoffAt],
   );
 
   useEffect(() => {
@@ -1588,6 +1641,17 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       }),
     );
   }, [editor, hoveredCommentId, selectedCommentId]);
+
+  // Layout effect so a comment the page keeps hidden never paints a highlight.
+  useLayoutEffect(() => {
+    if (!editor) return;
+
+    editor.view.dispatch(
+      editor.state.tr.setMeta(commentHighlightPluginKey, {
+        hiddenCommentIds,
+      }),
+    );
+  }, [editor, hiddenCommentIds]);
 
   useEffect(() => {
     if (!editor) return;
@@ -2253,11 +2317,11 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     );
   }, []);
 
-  const hasReviewRail = comments.size > 0 || criticChanges.length > 0;
+  const hasReviewRail = visibleComments.size > 0 || criticChanges.length > 0;
 
   const navigationTargets = useMemo(() => {
     const suggestionCommentIds = new Set(
-      criticChanges.flatMap((suggestion) => suggestion.commentIds),
+      visibleCriticChanges.flatMap((suggestion) => suggestion.commentIds),
     );
     const commentItems: ReviewNavigationItem[] = buildCommentThreadRailItems(
       railCommentGroups
@@ -2268,18 +2332,18 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
           ),
         }))
         .filter((group) => group.commentIds.length > 0),
-      comments,
+      visibleComments,
     ).map((item) => ({
       key: item.key,
       rootId: item.rootCommentId,
       kind:
-        comments.get(item.rootCommentId)?.scope === "document"
+        visibleComments.get(item.rootCommentId)?.scope === "document"
           ? "document"
           : "comment",
       anchorTop: item.anchorTop,
       commentIds: item.commentIds,
     }));
-    const suggestionItems: ReviewNavigationItem[] = criticChanges.map(
+    const suggestionItems: ReviewNavigationItem[] = visibleCriticChanges.map(
       (suggestion) => ({
         key: suggestion.changeId,
         rootId: suggestion.changeId,
@@ -2291,10 +2355,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
     return buildReviewNavigationTargets(
       [...commentItems, ...suggestionItems],
-      comments,
+      visibleComments,
       newCommentIds,
     );
-  }, [comments, criticChanges, newCommentIds, railCommentGroups]);
+  }, [visibleComments, visibleCriticChanges, newCommentIds, railCommentGroups]);
   const openThreadCount = navigationTargets.filter(
     (target) => target.isOpen,
   ).length;
@@ -2504,8 +2568,8 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   );
   const reviewRailProps = {
     commentGroups: railCommentGroups,
-    comments,
-    suggestions: criticChanges,
+    comments: visibleComments,
+    suggestions: visibleCriticChanges,
     selectedCommentId,
     hoveredCommentId,
     selectedChangeId,
@@ -2740,6 +2804,11 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
 }: PageCardEditorSurfaceProps) {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<ManualSaveResult> | null>(null);
+  // The comments this page loaded with. The rich-text surface remounts on
+  // every disk reload, so the set lives here, one level above it.
+  const [loadedCommentIds] = useState<ReadonlySet<string>>(() =>
+    getCriticMarkdownCommentIds(page.content),
+  );
   const pendingMarkdownRef = useRef(page.content);
   const recentMarkdownRef = useRef<Set<string>>(new Set());
   const previousEditorViewModeRef = useRef<EditorViewMode>(editorViewMode);
@@ -3040,6 +3109,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       layout={layout}
       focusRequestKey={focusRequestKey}
       sourceMarkdown={effectiveRichTextSourceMarkdown}
+      loadedCommentIds={loadedCommentIds}
       onMarkdownChange={handleMarkdownChange}
       interactionMode={interactionMode}
       onCommentRailPresenceChange={onCommentRailPresenceChange}
