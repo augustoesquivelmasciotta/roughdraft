@@ -53,6 +53,24 @@ export function getNewCommentIds(
   return newIds;
 }
 
+/**
+ * Comments the agent wrote that the page did not have when it loaded. They
+ * stay out of sight until the page is reloaded; the document still holds them
+ * and every save keeps them. The reviewer's own comments are never hidden.
+ */
+export function getHiddenAgentCommentIds(
+  comments: Iterable<CriticComment>,
+  loadedCommentIds: ReadonlySet<string>,
+): Set<string> {
+  const hiddenIds = new Set<string>();
+  for (const comment of comments) {
+    if (comment.authorType !== "ai") continue;
+    if (loadedCommentIds.has(comment.id)) continue;
+    hiddenIds.add(comment.id);
+  }
+  return hiddenIds;
+}
+
 export function isResolvedComment(comment: CriticComment | undefined) {
   return comment?.status === "resolved";
 }
