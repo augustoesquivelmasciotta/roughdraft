@@ -83,6 +83,17 @@ export async function appendInCodeEditor(page: Page, text: string) {
   await page.keyboard.type(text);
 }
 
+/** Replaces the whole text of the code editor, as typing over a selection. */
+export async function rewriteInCodeEditor(page: Page, text: string) {
+  const editor = codeEditor(page);
+  await expect(editor).toBeVisible();
+  await editor.click();
+  await page.keyboard.press(
+    process.platform === "darwin" ? "Meta+A" : "Control+A",
+  );
+  await page.keyboard.insertText(text);
+}
+
 export async function selectRichText(page: Page, text: string) {
   await richTextEditor(page).focus();
   await page.evaluate((targetText) => {

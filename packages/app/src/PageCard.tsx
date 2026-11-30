@@ -2804,10 +2804,11 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
 }: PageCardEditorSurfaceProps) {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<ManualSaveResult> | null>(null);
-  // The comments this page loaded with. The rich-text surface remounts on
-  // every disk reload, so the set lives here, one level above it.
-  const [loadedCommentIds] = useState<ReadonlySet<string>>(() =>
-    getCriticMarkdownCommentIds(page.content),
+  // The comments this page loaded with, or took on an explicit reload from
+  // disk. The rich-text surface remounts on every such reload, so the set
+  // lives here, one level above it.
+  const [loadedCommentIds, setLoadedCommentIds] = useState<ReadonlySet<string>>(
+    () => getCriticMarkdownCommentIds(page.content),
   );
   const pendingMarkdownRef = useRef(page.content);
   const recentMarkdownRef = useRef<Set<string>>(new Set());
@@ -3014,6 +3015,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
 
     if (forceResetChanged) {
       recentMarkdownRef.current.delete(page.content);
+      setLoadedCommentIds(getCriticMarkdownCommentIds(page.content));
       acceptMarkdown(page.content);
       return;
     }
