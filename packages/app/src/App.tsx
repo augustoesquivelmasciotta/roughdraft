@@ -62,6 +62,7 @@ import {
 } from "./document-comments";
 import { cn } from "./lib/utils";
 import { watchOpenRequests } from "./open-requests";
+import { mergeOutsideChange } from "./outside-change-merge";
 import type { DocumentSaveState } from "./PageCard";
 import { PreviewBackend } from "./preview-backend";
 import { RoughdraftFormatDemo } from "./RoughdraftFormatDemo";
@@ -1531,6 +1532,13 @@ function DocumentApp() {
   const documentDirtyRef = useRef(false);
   const documentSaveStateRef = useRef<DocumentSaveState>("saved");
   const documentDraftContentRef = useRef<string | null>(null);
+  // What is on disk now. It runs ahead of `documentPage` (what the editor
+  // started from) when the file changed outside the page: those changes wait
+  // for a reload, and every save merges the draft onto them.
+  const diskDocumentRef = useRef<Pick<Page, "content" | "version"> | null>(
+    null,
+  );
+  const [documentChangedOutside, setDocumentChangedOutside] = useState(false);
 
   backendRef.current = backend;
   documentPageRef.current = documentPage;
@@ -1544,7 +1552,75 @@ function DocumentApp() {
     // one and the server answers 409.
     documentPageRef.current = nextDocument;
     documentDraftContentRef.current = nextDocument.content;
+    diskDocumentRef.current = {
+      content: nextDocument.content,
+      version: nextDocument.version,
+    };
   }, []);
+
+  // A save wrote `written` (the draft merged onto disk) for the draft
+  // `draft`. The editor keeps showing the draft; disk moves on.
+  const commitSavedDraft = useCallback(
+    (saved: Page, draft: string, written: string) => {
+      const editorDocument = { ...saved, content: draft };
+      setDocumentPage(editorDocument);
+      documentPageRef.current = editorDocument;
+      documentDraftContentRef.current = draft;
+      diskDocumentRef.current = { content: written, version: saved.version };
+      if (written !== draft) setDocumentChangedOutside(true);
+    },
+    [],
+  );
+
+  // Writes the draft without losing what changed on disk since the page
+  // loaded: the draft is merged onto the disk version first. A write that
+  // lands in between (409) is read and merged again. Throws
+  // MarkdownFileConflictError when both changed the same lines.
+  const saveDraftOntoDisk = useCallback(
+    async (
+      currentBackend: StorageBackend,
+      relativePath: string,
+      draft: string,
+    ): Promise<{ saved: Page | undefined; written: string }> => {
+      for (let attempt = 0; ; attempt += 1) {
+        const base = documentPageRef.current?.content ?? draft;
+        const disk = diskDocumentRef.current;
+        let written = draft;
+        if (disk && disk.content !== base) {
+          const merged = mergeOutsideChange(base, draft, disk.content);
+          if (merged.status === "conflict") {
+            throw new MarkdownFileConflictError({
+              id: documentPageRef.current?.id ?? relativePath,
+              title: documentPageRef.current?.title ?? relativePath,
+              content: disk.content,
+              version: disk.version,
+            });
+          }
+          written = merged.markdown;
+        }
+
+        try {
+          const saved = await currentBackend.saveMarkdownFile(
+            relativePath,
+            written,
+            disk?.version ?? documentPageRef.current?.version,
+          );
+          return { saved, written };
+        } catch (error) {
+          if (!(error instanceof MarkdownFileConflictError) || attempt >= 2) {
+            throw error;
+          }
+          const current = await currentBackend.getMarkdownFile(relativePath);
+          diskDocumentRef.current = {
+            content: current.content,
+            version: current.version,
+          };
+          if (current.content !== base) setDocumentChangedOutside(true);
+        }
+      }
+    },
+    [],
+  );
 
   const loadDocument = useCallback(
     async (nextBackend: StorageBackend, relativePath: string) => {
@@ -1553,6 +1629,7 @@ function DocumentApp() {
       setActiveDocumentPath(relativePath);
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
+      setDocumentChangedOutside(false);
       return nextDocument;
     },
     [applyDocumentPage],
@@ -1722,18 +1799,15 @@ function DocumentApp() {
 
   const handleSaveDocument = useCallback(
     async (id: string, content: string) => {
-      if (!activeDocumentPath) return;
-      const expectedVersion =
-        documentPageRef.current?.id === id
-          ? documentPageRef.current.version
-          : undefined;
+      const currentBackend = backendRef.current;
+      if (!activeDocumentPath || !currentBackend) return;
 
-      let savedDocument: Page | undefined;
+      let result: Awaited<ReturnType<typeof saveDraftOntoDisk>>;
       try {
-        savedDocument = await backendRef.current?.saveMarkdownFile(
+        result = await saveDraftOntoDisk(
+          currentBackend,
           activeDocumentPath,
           content,
-          expectedVersion,
         );
       } catch (error) {
         if (error instanceof MarkdownFileConflictError) {
@@ -1745,18 +1819,18 @@ function DocumentApp() {
       const firstLine = content.split("\n")[0] || "";
       const fallbackTitle = id.split("/").at(-1) || id;
       const title = firstLine.replace(/^#*\s*/, "") || fallbackTitle;
-      const nextDocument = savedDocument ?? {
+      const savedDocument = result.saved ?? {
         id,
-        content,
+        content: result.written,
         title,
-        version: expectedVersion,
+        version: diskDocumentRef.current?.version,
       };
 
-      applyDocumentPage(nextDocument);
+      commitSavedDraft(savedDocument, content, result.written);
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
     },
-    [activeDocumentPath, applyDocumentPage],
+    [activeDocumentPath, commitSavedDraft, saveDraftOntoDisk],
   );
 
   const handleDocumentDirtyStateChange = useCallback((isDirty: boolean) => {
@@ -1805,6 +1879,7 @@ function DocumentApp() {
     applyDocumentPage(nextDocument);
     documentDirtyRef.current = false;
     setDocumentDiskChangeState("clean");
+    setDocumentChangedOutside(false);
     setDocumentForceResetKey(
       `${currentPath}:${nextDocument.version ?? Date.now()}`,
     );
@@ -1838,6 +1913,7 @@ function DocumentApp() {
     documentDirtyRef.current = false;
     handleDocumentSaveStateChange("saved");
     setDocumentDiskChangeState("clean");
+    setDocumentChangedOutside(false);
     setDocumentForceResetKey(
       `${currentPath}:${savedDocument.version ?? Date.now()}:overwrite`,
     );
@@ -1853,6 +1929,7 @@ function DocumentApp() {
     documentDirtyRef.current = false;
     handleDocumentSaveStateChange("saved");
     setDocumentDiskChangeState("clean");
+    setDocumentChangedOutside(false);
     // Remounts the editor on the restored text, dropping any pending edit.
     setDocumentForceResetKey(
       `${currentPath}:${restored.version ?? Date.now()}:discard`,
@@ -1870,23 +1947,31 @@ function DocumentApp() {
 
       const content =
         documentDraftContentRef.current ?? currentDocument.content;
-      const expectedVersion = currentDocument.version;
       const firstLine = content.split("\n")[0] || "";
       const fallbackTitle =
         currentDocument.id.split("/").at(-1) || currentDocument.id;
       const title = firstLine.replace(/^#*\s*/, "") || fallbackTitle;
 
-      const savedDocument = (await currentBackend.saveMarkdownFile(
-        currentPath,
-        content,
-        expectedVersion,
-      )) ?? {
-        ...currentDocument,
-        content,
-        title,
-      };
+      let result: Awaited<ReturnType<typeof saveDraftOntoDisk>>;
+      try {
+        result = await saveDraftOntoDisk(currentBackend, currentPath, content);
+      } catch (error) {
+        if (error instanceof MarkdownFileConflictError) {
+          setDocumentDiskChangeState("conflict");
+        }
+        throw error;
+      }
 
-      applyDocumentPage(savedDocument);
+      commitSavedDraft(
+        result.saved ?? {
+          ...currentDocument,
+          content: result.written,
+          title,
+          version: diskDocumentRef.current?.version,
+        },
+        content,
+        result.written,
+      );
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
 
@@ -1894,7 +1979,7 @@ function DocumentApp() {
         ? currentBackend.completeReview(currentPath, options)
         : { delivered: false };
     },
-    [applyDocumentPage],
+    [commitSavedDraft, saveDraftOntoDisk],
   );
 
   useEffect(() => {
@@ -1906,8 +1991,11 @@ function DocumentApp() {
       (event) => {
         if (disposed || event.path !== activeDocumentPath) return;
 
-        const currentDocument = documentPageRef.current;
-        if (event.version && currentDocument?.version === event.version) {
+        // Our own save, or a change already read.
+        if (
+          event.version &&
+          diskDocumentRef.current?.version === event.version
+        ) {
           return;
         }
 
@@ -1920,11 +2008,9 @@ function DocumentApp() {
           return;
         }
 
-        if (documentDirtyRef.current) {
-          setDocumentDiskChangeState("changed");
-          return;
-        }
-
+        // The change is read and kept for the next save to merge onto, but
+        // not shown: the page shows it after a reload (Cmd+R), so nothing
+        // moves under what the user is reading or typing.
         void (async () => {
           const currentBackend = backendRef.current;
           const currentPath = activeDocumentPathRef.current;
@@ -1934,10 +2020,18 @@ function DocumentApp() {
             const nextDocument =
               await currentBackend.getMarkdownFile(currentPath);
             if (disposed) return;
-            applyDocumentPage(nextDocument);
-            setDocumentDiskChangeState("clean");
+            diskDocumentRef.current = {
+              content: nextDocument.content,
+              version: nextDocument.version,
+            };
+            if (
+              nextDocument.content !== documentPageRef.current?.content &&
+              nextDocument.content !== documentDraftContentRef.current
+            ) {
+              setDocumentChangedOutside(true);
+            }
           } catch (error) {
-            console.error("Failed to reload changed markdown file:", error);
+            console.error("Failed to read changed markdown file:", error);
           }
         })();
       },
@@ -1947,7 +2041,7 @@ function DocumentApp() {
       disposed = true;
       stopWatching();
     };
-  }, [activeDocumentPath, applyDocumentPage, backend, documentDiskChangeState]);
+  }, [activeDocumentPath, backend, documentDiskChangeState]);
 
   const handleDocumentEditorViewModeChange = useCallback(
     (nextMode: DocumentEditorViewMode) => {
@@ -2021,6 +2115,7 @@ function DocumentApp() {
         onDocumentDirtyStateChange={handleDocumentDirtyStateChange}
         onDocumentLocalContentChange={handleDocumentLocalContentChange}
         documentDiskChangeState={documentDiskChangeState}
+        documentChangedOutside={documentChangedOutside}
         documentForceResetKey={documentForceResetKey}
         onReloadDocumentFromDisk={handleReloadDocumentFromDisk}
         onKeepEditingWithoutAutosave={handleKeepEditingWithoutAutosave}

@@ -368,6 +368,29 @@ export function DocumentSaveStatusIndicator({
   );
 }
 
+export function getReloadShortcutLabel(platform?: string | null) {
+  return isApplePlatform(platform) ? "⌘R" : "Ctrl+R";
+}
+
+/**
+ * A quiet line beside the save status: the file changed outside the page and
+ * a reload shows it. Nothing on the page moves until then.
+ */
+export function DocumentChangedOutsideNotice() {
+  const shortcut = getReloadShortcutLabel(getNavigatorPlatform());
+  return (
+    <button
+      type="button"
+      data-testid="document-changed-outside-notice"
+      title={`The file changed outside this page. ${shortcut} loads it; your edits are kept.`}
+      onClick={() => window.location.reload()}
+      className="rounded px-1 text-xs text-stone-400 transition-colors hover:text-stone-600 dark:text-stone-500 dark:hover:text-stone-300"
+    >
+      Changed · {shortcut} to load
+    </button>
+  );
+}
+
 export function isReviewHandoffDisabled({
   saveState,
   documentDiskChangeState,
@@ -480,6 +503,11 @@ interface DocumentWorkspaceProps {
   onDocumentDirtyStateChange: (isDirty: boolean) => void;
   onDocumentLocalContentChange: (markdown: string) => void;
   documentDiskChangeState: DiskChangeState;
+  /**
+   * The file changed outside the page (an agent, another editor). The page
+   * keeps showing what it has; a reload shows the new version.
+   */
+  documentChangedOutside?: boolean;
   documentForceResetKey: string | null;
   onReloadDocumentFromDisk: () => void | Promise<void>;
   onKeepEditingWithoutAutosave: () => void;
@@ -520,6 +548,7 @@ export function DocumentWorkspace({
   onDocumentDirtyStateChange,
   onDocumentLocalContentChange,
   documentDiskChangeState,
+  documentChangedOutside = false,
   documentForceResetKey,
   onReloadDocumentFromDisk,
   onKeepEditingWithoutAutosave,
@@ -1067,13 +1096,16 @@ export function DocumentWorkspace({
       <RemoteSessionBanner backend={backend} />
       {documentPage ? (
         <div
-          className="fixed top-3 left-3 z-[60]"
+          className="fixed top-3 left-3 z-[60] flex items-center gap-1"
           data-testid="document-save-status-corner"
         >
           <DocumentSaveStatusIndicator
             saveState={saveState}
             diskChangeState={documentDiskChangeState}
           />
+          {documentChangedOutside && documentDiskChangeState === "clean" ? (
+            <DocumentChangedOutsideNotice />
+          ) : null}
         </div>
       ) : null}
       <div

@@ -159,6 +159,13 @@ test.describe("tab window, change highlighting and live comments", () => {
       ].join("\n"),
     );
 
+    // Outside changes show only after a reload, never by themselves.
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toBeVisible();
+    await expect(richTextEditor(page)).not.toContainText("corrected claim");
+    await page.reload();
+
     await expect(page.getByTestId("change-highlight-count")).toHaveText(
       "2 changes",
     );
@@ -253,6 +260,93 @@ test.describe("tab window, change highlighting and live comments", () => {
     await page.reload();
     await expect(page.getByTestId("document-review-rail")).toContainText(
       "Reworded it in the next paragraph.",
+    );
+  });
+
+  test("an agent write while the user types changes nothing on screen, and the save keeps both", async ({
+    page,
+  }) => {
+    const relativePath = "typing.md";
+    const filePath = writeProjectFile(
+      projectDir,
+      relativePath,
+      [
+        "# Typing",
+        "",
+        "First paragraph with target text to review.",
+        "",
+        "Second paragraph the agent will fix.",
+        "",
+        "Third paragraph with other words in it.",
+        "",
+      ].join("\n"),
+    );
+
+    await openMarkdownFile(page, filePath);
+    await selectRichText(page, "target text");
+    await page.getByTestId("selection-menu-action-comment").click();
+    await page.getByTestId("comment-rail-c1-editor").fill("Is this right?");
+    await page.getByTestId("comment-rail-c1-action-save").click();
+    await expect
+      .poll(() => readProjectFile(projectDir, relativePath))
+      .toContain("Is this right?");
+
+    // The user starts a second comment and is typing it...
+    await selectRichText(page, "other words");
+    await page.getByTestId("selection-menu-action-comment").click();
+    const draft = page.getByTestId("comment-rail-c2-editor");
+    await draft.click();
+    await page.keyboard.type("My second");
+
+    // ...when the agent replies (taking the same next id, c2) and rewrites
+    // a paragraph, as `roughdraft reply` and an agent's edit do.
+    const reply = replyToComment(filePath, {
+      parentId: "c1",
+      message: "Yes, it is right.",
+    });
+    expect(reply.id).toBe("c2");
+    fs.writeFileSync(
+      filePath,
+      readProjectFile(projectDir, relativePath).replace(
+        "Second paragraph the agent will fix.",
+        "Second paragraph, fixed by the agent.",
+      ),
+    );
+
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toBeVisible();
+    await page.keyboard.type(" thought.");
+    await expect(draft).toHaveValue("My second thought.");
+    await expect(richTextEditor(page)).toContainText(
+      "Second paragraph the agent will fix.",
+    );
+    await page.getByTestId("comment-rail-c2-action-save").click();
+
+    // The save keeps the agent's reply and edit and the user's comment.
+    await expect
+      .poll(() => readProjectFile(projectDir, relativePath))
+      .toContain("My second thought.");
+    const saved = readProjectFile(projectDir, relativePath);
+    expect(saved).toContain("Yes, it is right.");
+    expect(saved).toContain("Second paragraph, fixed by the agent.");
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).not.toContainText("Yes, it is right.");
+    await expect(richTextEditor(page)).not.toContainText("fixed by the agent");
+
+    // Cmd+R shows everything together.
+    await page.reload();
+    await expect(richTextEditor(page)).toContainText(
+      "Second paragraph, fixed by the agent.",
+    );
+    await expect(page.getByTestId("document-review-rail")).toContainText(
+      "Yes, it is right.",
+    );
+    await expect(page.getByTestId("document-review-rail")).toContainText(
+      "My second thought.",
+    );
+    await expect(page.getByTestId("document-review-rail")).toContainText(
+      "Is this right?",
     );
   });
 });

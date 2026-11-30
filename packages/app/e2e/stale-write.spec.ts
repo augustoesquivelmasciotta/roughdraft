@@ -10,6 +10,7 @@ import {
   openMarkdownFile,
   readProjectFile,
   removeMarkdownProject,
+  rewriteInCodeEditor,
   writeProjectFile,
 } from "./helpers";
 
@@ -24,7 +25,55 @@ test.describe("stale writes", () => {
     removeMarkdownProject(projectDir);
   });
 
-  test("surfaces a save conflict when the file changed externally @smoke", async ({
+  test("merges a local draft with an external change instead of showing it live @smoke", async ({
+    page,
+  }) => {
+    await page.route("**/api/markdown-file/version**", (route) =>
+      route.abort(),
+    );
+
+    const filePath = writeProjectFile(
+      projectDir,
+      "merge.md",
+      "# Merge\n\nOriginal body.\n",
+    );
+
+    await openMarkdownFile(page, filePath, "code");
+    await expect(codeEditor(page)).toContainText("Original body.");
+
+    fs.writeFileSync(filePath, "# Merge\n\nExternal body.\n");
+    await appendInCodeEditor(page, "\nLocal body.\n");
+
+    // The save keeps both the external line and the local draft.
+    await expect
+      .poll(() => readProjectFile(projectDir, "merge.md"))
+      .toContain("Local body.");
+    expect(readProjectFile(projectDir, "merge.md")).toContain("External body.");
+    expect(readProjectFile(projectDir, "merge.md")).not.toContain(
+      "Original body.",
+    );
+    await expect(documentSaveStatus(page)).toHaveAttribute(
+      "aria-label",
+      "Saved",
+    );
+    await expect(fileConflictNotice(page)).toHaveCount(0);
+    // The page keeps what it showed until a reload.
+    await expect(codeEditor(page)).toContainText("Original body.");
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toBeVisible();
+
+    await page.reload();
+    await expect(codeEditor(page)).toContainText("External body.");
+    await expect(codeEditor(page)).toContainText("Local body.");
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toHaveCount(0);
+
+    logE2eEvent("stale-write.merged", { file: "merge.md" });
+  });
+
+  test("surfaces a save conflict when the external change touches the same lines", async ({
     page,
   }) => {
     await page.route("**/api/markdown-file/version**", (route) =>
@@ -40,8 +89,9 @@ test.describe("stale writes", () => {
     await openMarkdownFile(page, filePath, "code");
     await expect(codeEditor(page)).toContainText("Original body.");
 
+    // The external write and the draft both change the body line.
     fs.writeFileSync(filePath, "# Conflict\n\nExternal body.\n");
-    await appendInCodeEditor(page, "\nLocal body.\n");
+    await rewriteInCodeEditor(page, "# Conflict\n\nLocal body.\n");
 
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
@@ -89,7 +139,7 @@ test.describe("stale writes", () => {
     await expect(codeEditor(page)).toContainText("Original body.");
 
     fs.writeFileSync(filePath, "# Conflict\n\nExternal body.\n");
-    await appendInCodeEditor(page, "\nLocal overwrite body.\n");
+    await rewriteInCodeEditor(page, "# Conflict\n\nLocal overwrite body.\n");
 
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
@@ -136,7 +186,7 @@ test.describe("stale writes", () => {
     await expect(codeEditor(page)).toContainText("Original body.");
 
     fs.writeFileSync(filePath, "# Manual Conflict\n\nExternal body.\n");
-    await appendInCodeEditor(page, "\nLocal body.\n");
+    await rewriteInCodeEditor(page, "# Manual Conflict\n\nLocal body.\n");
     await page.keyboard.press(
       process.platform === "darwin" ? "Meta+S" : "Control+S",
     );
@@ -176,7 +226,7 @@ test.describe("stale writes", () => {
 
     fs.writeFileSync(filePath, "# External\n");
     fs.utimesSync(filePath, fixedTimestamp, fixedTimestamp);
-    await appendInCodeEditor(page, "\nLocal body.\n");
+    await rewriteInCodeEditor(page, "# Local\n\nLocal body.\n");
 
     await expect(documentSaveStatus(page)).toHaveAttribute(
       "aria-label",
@@ -262,7 +312,10 @@ test.describe("stale writes", () => {
       await expect(codeEditor(page)).toContainText("Original body.");
 
       fs.writeFileSync(filePath, "# Layout conflict\n\nExternal body.\n");
-      await appendInCodeEditor(page, `\nLocal body ${viewport.width}.\n`);
+      await rewriteInCodeEditor(
+        page,
+        `# Layout conflict\n\nLocal body ${viewport.width}.\n`,
+      );
 
       const conflictNotice = fileConflictNotice(page);
       const statusStack = page.getByTestId("document-status-stack");
