@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   closeOrcaTabShowing,
   isSameRoughdraftDocument,
+  listOrcaTabWindows,
   type OrcaCommandResult,
   openOrcaTab,
   resolveOrcaTarget,
@@ -339,6 +340,60 @@ describe("openOrcaTab", () => {
       reused: false,
       browserPageId: "page-late",
     });
+  });
+});
+
+describe("listOrcaTabWindows", () => {
+  const target = { command: "orca", worktree: `id:${WORKTREE_ID}` };
+
+  it("maps this server's tab windows in the worktree to their Orca tabs", async () => {
+    const orca = scriptedOrca({
+      "tab list": [
+        orcaJson({
+          tabs: [
+            tab("page-doc", DOC_URL),
+            tab("page-w1", "http://localhost:7373/tabs?window=w1&tab=%2Fa.md"),
+            tab("page-dev", "http://localhost:5173/tabs?window=w2"),
+          ],
+        }),
+      ],
+    });
+
+    const windows = await listOrcaTabWindows({
+      target,
+      port: 7373,
+      run: orca.run,
+    });
+
+    expect([...windows]).toEqual([["w1", "page-w1"]]);
+    expect(orca.calls[0]?.args).toEqual([
+      "tab",
+      "list",
+      "--worktree",
+      `id:${WORKTREE_ID}`,
+      "--json",
+    ]);
+  });
+
+  it("vouches for no window when Orca cannot list the worktree", async () => {
+    const failing = scriptedOrca({
+      "tab list": [orcaError("selector_not_found")],
+    });
+    const unknownWorktree = scriptedOrca({});
+
+    expect(
+      (await listOrcaTabWindows({ target, port: 7373, run: failing.run })).size,
+    ).toBe(0);
+    expect(
+      (
+        await listOrcaTabWindows({
+          target: { command: "orca", worktree: null },
+          port: 7373,
+          run: unknownWorktree.run,
+        })
+      ).size,
+    ).toBe(0);
+    expect(unknownWorktree.calls).toEqual([]);
   });
 });
 

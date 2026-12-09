@@ -86,6 +86,8 @@ interface TabWindow {
   createdAt: number;
   lastSeenAt: number;
   polled: boolean;
+  /** The Orca worktree whose caller was told to open this window, if any. */
+  orcaWorktree: string | null;
   tabs: WindowTab[];
   pending: TabCommand[];
 }
@@ -110,6 +112,13 @@ export interface TabOpenRequest {
   now?: boolean;
   windowId?: string;
   orcaTarget?: OrcaTargetSnapshot | null;
+  /**
+   * The windows the caller can see: a live window outside this list is not
+   * reused, and a copy of the document it holds is closed. Omitted, every live
+   * window counts (a caller with no place of its own, such as a plain
+   * terminal).
+   */
+  reusableWindowIds?: readonly string[] | null;
 }
 
 export interface TabOpenResponse {
@@ -337,6 +346,19 @@ export class TabWindowRegistry {
     // One request is one review set: it opens together or waits together.
     const immediate = forceNow || batchIdle;
     const orcaTarget = request.orcaTarget ?? null;
+    const visibleIds = request.reusableWindowIds
+      ? new Set(request.reusableWindowIds)
+      : null;
+    // Why: a live window in another Orca worktree, a chat pane or Chrome is
+    // out of the caller's sight, so adding a document there shows it to
+    // nobody. A window this same worktree was just told to open counts while
+    // it loads, before Orca lists its tab.
+    const canReuse = (window: TabWindow) =>
+      !visibleIds ||
+      visibleIds.has(window.id) ||
+      (!window.polled &&
+        Boolean(orcaTarget?.worktree) &&
+        window.orcaWorktree === orcaTarget?.worktree);
 
     const resultByPath = new Map<string, TabOpenResult>();
     const toAdd: {
@@ -346,7 +368,7 @@ export class TabWindowRegistry {
     }[] = [];
 
     for (const tab of inputs.values()) {
-      const holder = this.findHolder(tab.path, now);
+      const holder = this.findHolder(tab.path, now, canReuse);
       if (holder) {
         holder.pending.push({ type: "focus", path: tab.path });
         resultByPath.set(normalizePath(tab.path), {
@@ -419,7 +441,25 @@ export class TabWindowRegistry {
         this.batchOpenedAt = now;
         queueChanged = true;
       }
-      const delivery = this.deliver(toAdd, request.windowId, now);
+      const delivery = this.deliver(toAdd, request.windowId, now, {
+        canReuse,
+        orcaWorktree: orcaTarget?.worktree ?? null,
+      });
+      // One live version: the copies in windows the caller cannot see close.
+      for (const tab of toAdd) {
+        for (const window of this.windows.values()) {
+          if (window.id === delivery.windowId || !this.isLive(window, now)) {
+            continue;
+          }
+          const before = window.tabs.length;
+          window.tabs = window.tabs.filter(
+            (entry) => !samePath(entry.path, tab.path),
+          );
+          if (window.tabs.length !== before) {
+            window.pending.push({ type: "close", path: tab.path });
+          }
+        }
+      }
       for (const tab of toAdd) {
         resultByPath.set(normalizePath(tab.path), {
           path: tab.path,
@@ -456,6 +496,7 @@ export class TabWindowRegistry {
         createdAt: now,
         lastSeenAt: now,
         polled: true,
+        orcaWorktree: null,
         tabs: [],
         pending: [],
       };
@@ -635,6 +676,11 @@ export class TabWindowRegistry {
     };
   }
 
+  /** True when some window is live, so an open may be answered by reusing it. */
+  hasLiveWindow(): boolean {
+    return this.newestLiveWindow(this.now()) !== null;
+  }
+
   queueState(): { count: number; releaseAt: string | null } {
     return { count: this.queued.length, releaseAt: this.releaseAtIso() };
   }
@@ -652,19 +698,26 @@ export class TabWindowRegistry {
     return window && this.isLive(window, now) ? window : null;
   }
 
-  private newestLiveWindow(now: number): TabWindow | null {
+  private newestLiveWindow(
+    now: number,
+    canReuse: (window: TabWindow) => boolean = () => true,
+  ): TabWindow | null {
     let best: TabWindow | null = null;
     for (const window of this.windows.values()) {
-      if (!this.isLive(window, now)) continue;
+      if (!this.isLive(window, now) || !canReuse(window)) continue;
       if (!best || window.lastSeenAt >= best.lastSeenAt) best = window;
     }
     return best;
   }
 
-  private findHolder(targetPath: string, now: number): TabWindow | null {
+  private findHolder(
+    targetPath: string,
+    now: number,
+    canReuse: (window: TabWindow) => boolean = () => true,
+  ): TabWindow | null {
     let best: TabWindow | null = null;
     for (const window of this.windows.values()) {
-      if (!this.isLive(window, now)) continue;
+      if (!this.isLive(window, now) || !canReuse(window)) continue;
       if (!window.tabs.some((tab) => samePath(tab.path, targetPath))) continue;
       if (!best || window.lastSeenAt >= best.lastSeenAt) best = window;
     }
@@ -692,10 +745,14 @@ export class TabWindowRegistry {
     tabs: { path: string; label: string | null; since: string | null }[],
     windowId: string | undefined,
     now: number,
+    options: {
+      canReuse?: (window: TabWindow) => boolean;
+      orcaWorktree?: string | null;
+    } = {},
   ): { windowId: string; url?: string } {
     const live = windowId
       ? this.liveWindow(windowId, now)
-      : this.newestLiveWindow(now);
+      : this.newestLiveWindow(now, options.canReuse);
     const entries: WindowTab[] = tabs.map((tab) => ({
       path: tab.path,
       label: tab.label,
@@ -725,6 +782,7 @@ export class TabWindowRegistry {
       createdAt: now,
       lastSeenAt: now,
       polled: false,
+      orcaWorktree: options.orcaWorktree ?? null,
       tabs: entries,
       pending: [],
     });
