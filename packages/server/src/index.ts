@@ -19,7 +19,9 @@ import {
 } from "./network.js";
 import {
   closeOrcaTabShowing,
+  focusOrcaTab,
   isSameRoughdraftDocument,
+  listOrcaTabWindows,
   openOrcaTab,
   type RunOrcaCommand,
   runOrcaCommand,
@@ -1730,12 +1732,48 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
     const orcaTarget = readOrcaTarget(body.orcaTarget);
+    // Why: a caller in an Orca worktree only sees the tabs of that worktree.
+    // A live window anywhere else (another worktree, a chat pane, Chrome)
+    // would take the document and show it to nobody, so only the windows Orca
+    // lists in the caller's worktree may be reused. Asked only when there is
+    // a live window to vouch for.
+    const visibleWindows =
+      orcaTarget && tabWindows.hasLiveWindow()
+        ? await listOrcaTabWindows({
+            target: orcaTarget,
+            port,
+            run: orca.run,
+          })
+        : null;
     const response = tabWindows.open({
       tabs,
       now: body.now === true,
       windowId: readWindowId(body),
       orcaTarget,
+      ...(visibleWindows
+        ? { reusableWindowIds: [...visibleWindows.keys()] }
+        : {}),
     });
+    // A reused window may sit behind another tab of the worktree.
+    if (orcaTarget && visibleWindows) {
+      const pages = new Set(
+        response.results.flatMap((result) => {
+          const page =
+            (result.status === "added" || result.status === "focused") &&
+            result.windowId
+              ? visibleWindows.get(result.windowId)
+              : undefined;
+          return page ? [page] : [];
+        }),
+      );
+      for (const browserPageId of pages) {
+        await focusOrcaTab({
+          command: orcaTarget.command,
+          browserPageId,
+          run: orca.run,
+        });
+      }
+    }
 
     // The MCP has no terminal to open a window in: it asks the server to.
     let opened: boolean | undefined;

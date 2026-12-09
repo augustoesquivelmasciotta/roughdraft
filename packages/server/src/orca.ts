@@ -61,6 +61,9 @@ const LIST_TIMEOUT_MS = 10_000;
 const LOOKUP_TIMEOUT_MS = 2_500;
 // Why: `tab create` returns once the page has loaded, so it needs more room.
 const CREATE_TIMEOUT_MS = 30_000;
+// Why: the server focuses a reused tab window inside an open request, which
+// the CLI gives up on after 10 s.
+const FOCUS_TIMEOUT_MS = 4_000;
 
 /**
  * Where `roughdraft open` should put an Orca tab, or null to keep using the
@@ -217,13 +220,14 @@ async function bringForward(
   run: RunOrcaCommand,
   command: string,
   browserPageId: string,
+  timeoutMs = LIST_TIMEOUT_MS,
 ) {
   // Why: the tab exists either way; failing to focus it is not worth a fallback
   // that would open the document a second time.
   await run(
     command,
     ["tab", "switch", "--page", browserPageId, "--focus", "--json"],
-    { timeoutMs: LIST_TIMEOUT_MS },
+    { timeoutMs },
   ).catch(() => undefined);
 }
 
@@ -321,6 +325,64 @@ export async function openOrcaTab({
 
   await bringForward(run, command, browserPageId);
   return { opened: true, reused: false, browserPageId };
+}
+
+/**
+ * The Roughdraft tab windows (`/tabs?window=<id>` on this server's port) that
+ * have an Orca tab in the target worktree, as window id to Orca page id.
+ * Empty when Orca cannot say: a window nobody can prove is in the worktree is
+ * not one its caller can see.
+ */
+export async function listOrcaTabWindows({
+  target,
+  port,
+  run,
+}: {
+  target: OrcaTarget;
+  port: number;
+  run: RunOrcaCommand;
+}): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  // Why: without a worktree Orca may list every worktree's tabs.
+  if (!target.worktree) return found;
+  const listed = await listTabs(
+    run,
+    target.command,
+    target.worktree,
+    LOOKUP_TIMEOUT_MS,
+  ).catch(() => null);
+  if (!listed?.ok) return found;
+  for (const tab of listed.tabs) {
+    let parsed: URL;
+    try {
+      parsed = new URL(tab.url);
+    } catch {
+      continue;
+    }
+    const windowId = parsed.searchParams.get("window");
+    if (
+      parsed.pathname === "/tabs" &&
+      parsed.port === String(port) &&
+      windowId &&
+      !found.has(windowId)
+    ) {
+      found.set(windowId, tab.browserPageId);
+    }
+  }
+  return found;
+}
+
+/** Brings an Orca tab forward. Never throws: the tab exists either way. */
+export async function focusOrcaTab({
+  command,
+  browserPageId,
+  run,
+}: {
+  command: string;
+  browserPageId: string;
+  run: RunOrcaCommand;
+}): Promise<void> {
+  await bringForward(run, command, browserPageId, FOCUS_TIMEOUT_MS);
 }
 
 /**

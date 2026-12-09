@@ -403,6 +403,52 @@ describe("TabWindowRegistry", () => {
     });
   });
 
+  it("joins the window its own Orca worktree was just told to open", () => {
+    const registry = make();
+    const orcaTarget = { command: "orca", worktree: "id:w" };
+    const first = registry.open({ tabs: [{ path: "/docs/a.md" }], orcaTarget });
+    clock += 5_000;
+
+    // Orca does not list the tab yet: the page is still loading.
+    const second = registry.open({
+      tabs: [{ path: "/docs/b.md" }],
+      now: true,
+      orcaTarget,
+      reusableWindowIds: [],
+    });
+    const elsewhere = registry.open({
+      tabs: [{ path: "/docs/c.md" }],
+      now: true,
+      orcaTarget: { command: "orca", worktree: "id:other" },
+      reusableWindowIds: [],
+    });
+
+    expect(second.results[0]).toMatchObject({
+      status: "added",
+      windowId: first.windowId,
+    });
+    expect(elsewhere.results[0]?.status).toBe("open-window");
+    expect(elsewhere.windowId).not.toBe(first.windowId);
+  });
+
+  it("leaves a copy the caller cannot see alone while the document only queues", () => {
+    const registry = make();
+    const first = registry.open({ tabs: [{ path: "/docs/a.md" }] });
+    const windowId = first.windowId as string;
+    registry.poll(windowId, [tabState("/docs/a.md")]);
+
+    const again = registry.open({
+      tabs: [{ path: "/docs/a.md" }],
+      orcaTarget: { command: "orca", worktree: "id:w" },
+      reusableWindowIds: [],
+    });
+
+    expect(again.results[0]?.status).toBe("queued");
+    expect(registry.poll(windowId, [tabState("/docs/a.md")]).commands).toEqual(
+      [],
+    );
+  });
+
   it("forgets a tab that vanishes from a live window's poll", () => {
     const registry = make();
     const first = registry.open({

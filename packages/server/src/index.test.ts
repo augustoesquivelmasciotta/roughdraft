@@ -1836,13 +1836,20 @@ describe("tab window routes", () => {
   let stateDir: string;
   let opened: Array<{ url: string; orcaTarget: unknown }>;
 
-  function makeApp() {
+  function makeApp(orca?: {
+    command: string;
+    run: (
+      command: string,
+      args: string[],
+    ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  }) {
     return createApp({
       homeDir,
       stateDir,
       port: 7373,
       tabBatchMinutes: 120,
       staticDirPath: homeDir,
+      ...(orca ? { orca } : {}),
       openTabWindow: async (windowRequest) => {
         opened.push(windowRequest);
         return true;
@@ -2093,5 +2100,166 @@ describe("tab window routes", () => {
     } finally {
       dispose();
     }
+  });
+
+  describe("a caller inside an Orca worktree", () => {
+    const callerTarget = { command: "orca", worktree: "id:B" };
+
+    /** Answers `orca tab list` with whatever `shown` holds when asked. */
+    function fakeWorktreeOrca() {
+      const calls: string[][] = [];
+      const shown: Array<{ browserPageId: string; url: string }> = [];
+      return {
+        calls,
+        shown,
+        orca: {
+          command: "orca",
+          run: async (_command: string, args: string[]) => {
+            calls.push(args);
+            const result =
+              args[1] === "list"
+                ? {
+                    tabs: shown.map((tab) => ({
+                      ...tab,
+                      active: false,
+                      loadError: null,
+                    })),
+                  }
+                : { switched: true };
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ ok: true, result }),
+              stderr: "",
+            };
+          },
+        },
+      };
+    }
+
+    /** Opens /docs/a.md from outside Orca and makes its window live. */
+    async function openLiveWindow(app: ReturnType<typeof makeApp>["app"]) {
+      const first = await request(app)
+        .post("/api/tabs/open")
+        .send({ tabs: [{ path: "/docs/a.md" }] });
+      const windowId = first.body.windowId as string;
+      await request(app)
+        .post("/api/tab-windows/poll")
+        .send({
+          windowId,
+          tabs: [
+            {
+              path: "/docs/a.md",
+              label: null,
+              active: true,
+              done: false,
+              openThreads: 0,
+            },
+          ],
+        });
+      return windowId;
+    }
+
+    it("opens a window in the caller's worktree when the live window is elsewhere", async () => {
+      const fake = fakeWorktreeOrca();
+      const { app, dispose } = makeApp(fake.orca);
+      try {
+        const liveWindow = await openLiveWindow(app);
+        const response = await request(app)
+          .post("/api/tabs/open")
+          .send({
+            tabs: [{ path: "/docs/b.md" }],
+            now: true,
+            orcaTarget: callerTarget,
+          });
+        expect(response.body.results[0].status).toBe("open-window");
+        expect(response.body.url).toEqual(expect.any(String));
+        expect(response.body.windowId).not.toBe(liveWindow);
+      } finally {
+        dispose();
+      }
+    });
+
+    it("does not count a document as shown when its window is in another worktree", async () => {
+      const fake = fakeWorktreeOrca();
+      const { app, dispose } = makeApp(fake.orca);
+      try {
+        const liveWindow = await openLiveWindow(app);
+        const response = await request(app)
+          .post("/api/tabs/open")
+          .send({
+            tabs: [{ path: "/docs/a.md" }],
+            now: true,
+            orcaTarget: callerTarget,
+          });
+        expect(response.body.results[0].status).toBe("open-window");
+        expect(response.body.url).toEqual(expect.any(String));
+        expect(response.body.windowId).not.toBe(liveWindow);
+
+        const poll = await request(app)
+          .post("/api/tab-windows/poll")
+          .send({ windowId: liveWindow, tabs: [] });
+        expect(poll.body.commands).toContainEqual({
+          type: "close",
+          path: "/docs/a.md",
+        });
+      } finally {
+        dispose();
+      }
+    });
+
+    it("reuses the live window when its Orca tab is in the caller's worktree", async () => {
+      const fake = fakeWorktreeOrca();
+      const { app, dispose } = makeApp(fake.orca);
+      try {
+        const liveWindow = await openLiveWindow(app);
+        fake.shown.push({
+          browserPageId: "page-w",
+          url: `http://localhost:7373/tabs?window=${liveWindow}&tab=%2Fdocs%2Fa.md`,
+        });
+        const response = await request(app)
+          .post("/api/tabs/open")
+          .send({
+            tabs: [{ path: "/docs/b.md" }],
+            now: true,
+            orcaTarget: callerTarget,
+          });
+        expect(response.body.results[0]).toMatchObject({
+          path: "/docs/b.md",
+          status: "added",
+          windowId: liveWindow,
+        });
+        expect(response.body.url).toBeUndefined();
+        expect(fake.calls).toContainEqual([
+          "tab",
+          "switch",
+          "--page",
+          "page-w",
+          "--focus",
+          "--json",
+        ]);
+      } finally {
+        dispose();
+      }
+    });
+
+    it("keeps reusing the live window for a caller outside Orca", async () => {
+      const fake = fakeWorktreeOrca();
+      const { app, dispose } = makeApp(fake.orca);
+      try {
+        const liveWindow = await openLiveWindow(app);
+        const response = await request(app)
+          .post("/api/tabs/open")
+          .send({ tabs: [{ path: "/docs/b.md" }], now: true });
+        expect(response.body.results[0]).toMatchObject({
+          path: "/docs/b.md",
+          status: "added",
+          windowId: liveWindow,
+        });
+        expect(response.body.url).toBeUndefined();
+        expect(fake.calls).toEqual([]);
+      } finally {
+        dispose();
+      }
+    });
   });
 });
