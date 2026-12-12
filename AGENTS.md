@@ -139,6 +139,17 @@ Before creating or updating a PR:
 8. Create the PR with `gh pr create --base main`.
 9. If the PR resolves GitHub issues, include closing keywords such as `Fixes #123` in the PR body.
 
+## Install After Landing (fork)
+
+The user's rule (2026-12-12): every change that lands on `main` is installed right away, without asking. This works the same way as the Super Productivity fork.
+
+1. From the main checkout (`~/Documents/Áreas/roughdraft-fork`, on `main` and up to date), run `pnpm install:fork`. It builds, installs into `~/.local`, restarts the server and reloads the Orca tabs. The restart is approved. Do not queue an install question for the user.
+2. Verify:
+   - `roughdraft status --json` shows `managed: true` with a new `pid`;
+   - `bash scripts/check-installed.sh` exits 0. The daily 09:20 check must stay quiet.
+   - If the server is not managed (an old server reused), stop it and run `roughdraft start`.
+3. The open tab windows report their tabs again on their next poll, so documents come back by themselves. Compare `GET /api/tabs` before and after. Reopen only what is missing, as tabs of one window, with `~/.claude/bin/roughdraft-focus`. Never use one window per document.
+
 ## Plan Writing Workflow
 
 When the user asks for a plan, write the plan as a Markdown file in `.context/` so it is easy to review, revise, and keep out of commits.
