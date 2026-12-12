@@ -9,11 +9,14 @@
 #
 # Never installs. Principle #22 surfacing, read by /health-check:
 #   status/last-check.json  ts + exit_code + stage + message + log_path
-#   macOS notification      only when the check does not pass
+#   failure task            only when the check does not pass: in SP Today,
+#                           through ~/.claude/bin/job-failure (no macOS
+#                           notification; ~/.claude/rules/job-failures.md)
 #
 # Env: ROUGHDRAFT_INSTALL_PREFIX (default ~/.local),
 #      ROUGHDRAFT_MAINTENANCE_DIR (default ~/.claude-tlon2/maintenance/roughdraft-fork),
-#      ROUGHDRAFT_CHECK_QUIET=1 to skip the notification
+#      ROUGHDRAFT_JOB_FAILURE (default ~/.claude/bin/job-failure),
+#      ROUGHDRAFT_CHECK_QUIET=1 to skip the failure task
 
 set -u
 
@@ -23,6 +26,7 @@ stamp="$prefix/lib/node_modules/roughdraft/packages/server/dist/build-info.json"
 maintenance_dir="${ROUGHDRAFT_MAINTENANCE_DIR:-$HOME/.claude-tlon2/maintenance/roughdraft-fork}"
 status_file="$maintenance_dir/status/last-check.json"
 log_file="$maintenance_dir/logs/check-$(date +%Y-%m-%d).log"
+job_failure="${ROUGHDRAFT_JOB_FAILURE:-$HOME/.claude/bin/job-failure}"
 fix="cd \"$repo_root\" && git pull && pnpm install:fork"
 mkdir -p "$maintenance_dir/status" "$maintenance_dir/logs"
 
@@ -43,7 +47,10 @@ print(json.dumps({
 PY
   log "$stage: $message"
   if [[ "$exit_code" != 0 && -z "${ROUGHDRAFT_CHECK_QUIET:-}" ]]; then
-    osascript -e "display notification \"The installed build is not origin/main ($stage). Run pnpm install:fork in the fork.\" with title \"Roughdraft fork: install check\"" >/dev/null 2>&1 || true
+    "$job_failure" report --job com.augus.roughdraft-fork.check \
+      --name "Roughdraft fork install check" --stage "$stage" --error "$message" \
+      --log "$log_file" --retry "bash $repo_root/scripts/check-installed.sh" \
+      >>"$log_file" 2>&1 || log "job-failure did not report the failure (exit $?)."
   fi
   exit "$exit_code"
 }
