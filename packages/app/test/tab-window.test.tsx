@@ -13,6 +13,7 @@ import type {
   TabWindowCommand,
   TabWindowQueueState,
 } from "../src/tab-window-client";
+import { createMemoryStorage } from "./memory-storage";
 
 const A = "/docs/a.md";
 const B = "/docs/b.md";
@@ -65,6 +66,7 @@ describe("tab window", () => {
   let closeWindow: ReturnType<typeof vi.spyOn>;
   let closeTabRequests: string[];
   let closeTabResult: boolean;
+  let metadata: Record<string, { title: string | null; blocking: boolean }>;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -76,6 +78,7 @@ describe("tab window", () => {
     polls = [];
     closeTabRequests = [];
     closeTabResult = true;
+    metadata = {};
     closeWindow = vi.spyOn(window, "close").mockImplementation(() => {});
     vi.stubGlobal(
       "fetch",
@@ -87,6 +90,15 @@ describe("tab window", () => {
           nextCommands = [];
           return new Response(JSON.stringify({ commands, queue }));
         }
+        if (url === "/api/tabs/metadata") {
+          return new Response(
+            JSON.stringify({
+              documents: (body.paths as string[]).flatMap((path) =>
+                metadata[path] ? [{ path, ...metadata[path] }] : [],
+              ),
+            }),
+          );
+        }
         if (url === "/api/orca/close-tab") {
           closeTabRequests.push(body.url);
           return new Response(JSON.stringify({ closed: closeTabResult }));
@@ -94,6 +106,8 @@ describe("tab window", () => {
         return new Response("{}", { status: 404 });
       }),
     );
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    window.localStorage.setItem("roughdraft:tab-panel", "hidden");
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -369,6 +383,105 @@ describe("tab window", () => {
     expect(params.getAll("tab")).toEqual([B]);
     expect(params.get("window")).toBe("w1");
     expect(window.location.pathname).toBe("/tabs");
+  });
+
+  describe("document list", () => {
+    const BOTH = `?window=w1&tab=${encodeURIComponent(A)}&tab=${encodeURIComponent(B)}`;
+    const panel = () => queryByTestId(container, "tab-window-panel");
+    const strip = () => queryByTestId(container, "tab-window-strip");
+
+    async function renderWithList(search = BOTH) {
+      window.localStorage.setItem("roughdraft:tab-panel", "open");
+      await renderTabWindow(search);
+    }
+
+    async function pressShortcut(target: Window) {
+      await act(async () => {
+        target.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "E",
+            shiftKey: true,
+            ctrlKey: true,
+            bubbles: true,
+          }),
+        );
+      });
+    }
+
+    it("shows each document's title and folder instead of the strip", async () => {
+      metadata[A] = { title: "Weekly plan", blocking: false };
+      await renderWithList();
+
+      expect(strip()).toBeNull();
+      expect(tabButton(A).textContent).toBe("Weekly plandocs");
+      // No H1: the file name without .md.
+      expect(tabButton(B).textContent).toBe("bdocs");
+      expect(tabButton(A).getAttribute("data-active")).toBe("true");
+    });
+
+    it("activates a document on click, as its tab does", async () => {
+      await renderWithList();
+
+      await click(tabButton(B));
+
+      expect(tabButton(B).getAttribute("data-active")).toBe("true");
+      expect(tabButton(A).getAttribute("data-active")).toBe("false");
+      expect(frame(B)?.classList.contains("hidden")).toBe(false);
+    });
+
+    it("closes a document with its x button", async () => {
+      await renderWithList();
+
+      await click(getByTestId(container, `tab-window-close-${A}`));
+
+      expect(queryByTestId(container, `tab-window-tab-${A}`)).toBeNull();
+      expect(tabButton(B).getAttribute("data-active")).toBe("true");
+    });
+
+    it("marks blocking documents by title or by the server's metadata", async () => {
+      metadata[A] = { title: "Bloqueante: elegir", blocking: false };
+      metadata[B] = { title: "Menu", blocking: true };
+      metadata[C] = { title: "Notes", blocking: false };
+      await renderWithList(`${BOTH}&tab=${encodeURIComponent(C)}`);
+
+      const marked = [A, B, C].map(
+        (path) =>
+          queryByTestId(container, `tab-window-blocking-${path}`) !== null,
+      );
+      expect(marked).toEqual([true, true, false]);
+    });
+
+    it("hides to the strip and shows again without reloading the documents, and remembers it", async () => {
+      await renderWithList();
+      const loaded = frame(A);
+
+      await click(getByTestId(container, "tab-window-panel-toggle"));
+      expect(panel()).toBeNull();
+      expect(strip()).not.toBeNull();
+      expect(frame(A)).toBe(loaded);
+      expect(window.localStorage.getItem("roughdraft:tab-panel")).toBe(
+        "hidden",
+      );
+
+      await click(getByTestId(container, "tab-window-panel-toggle"));
+      expect(panel()).not.toBeNull();
+      expect(frame(A)).toBe(loaded);
+      expect(window.localStorage.getItem("roughdraft:tab-panel")).toBe("open");
+    });
+
+    it("toggles with Ctrl+Shift+E pressed in the window or inside a document", async () => {
+      await renderWithList();
+
+      await pressShortcut(window);
+      expect(panel()).toBeNull();
+
+      const loaded = frame(A) as HTMLIFrameElement;
+      await act(async () => {
+        loaded.dispatchEvent(new Event("load"));
+      });
+      await pressShortcut(loaded.contentWindow as Window);
+      expect(panel()).not.toBeNull();
+    });
   });
 
   it("is what the app renders on the /tabs route", async () => {

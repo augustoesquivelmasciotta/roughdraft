@@ -40,6 +40,7 @@ import {
   type TabState,
   TabWindowRegistry,
 } from "./tab-windows.js";
+import { describeTabDocuments, MAX_METADATA_PATHS } from "./tab-metadata.js";
 import { resolveUpdateStatus } from "./update-status.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1696,6 +1697,27 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
         })
       : [];
     res.json(tabWindows.poll(windowId, tabs));
+  });
+
+  // Titles and blocking marks for the tab window's document list.
+  app.post("/api/tabs/metadata", (req, res) => {
+    const paths = (req.body as { paths?: unknown } | undefined)?.paths;
+    if (!Array.isArray(paths)) {
+      res.status(400).json({ error: "paths is required" });
+      return;
+    }
+    res.json({
+      documents: describeTabDocuments(
+        paths
+          .filter((value): value is string => typeof value === "string")
+          .slice(0, MAX_METADATA_PATHS),
+        path.join(
+          process.env.REVIEW_BATCH_DIR ||
+            path.join(homeDir, ".batch-queue", "review-batch"),
+          "ledger.json",
+        ),
+      ),
+    });
   });
 
   app.post("/api/tabs/open", async (req, res) => {

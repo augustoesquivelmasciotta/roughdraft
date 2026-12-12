@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { replyToComment } from "../../server/src/review-comments";
 import {
@@ -53,6 +54,8 @@ test.describe("tab window, change highlighting and live comments", () => {
       data: {
         tabs: [{ path: firstPath }, { path: secondPath }],
         now: true,
+        // Its own window, whatever other tests have open on this server.
+        windowId: crypto.randomUUID(),
       },
     });
     expect(opened.ok()).toBe(true);
@@ -74,8 +77,8 @@ test.describe("tab window, change highlighting and live comments", () => {
 
     const firstTab = page.getByTestId(`tab-window-tab-${firstPath}`);
     const secondTab = page.getByTestId(`tab-window-tab-${secondPath}`);
-    await expect(firstTab).toContainText("first-doc.md");
-    await expect(secondTab).toContainText("second-doc.md");
+    await expect(firstTab).toContainText("First Doc");
+    await expect(secondTab).toContainText("Second Doc");
     await expect(firstTab).toHaveAttribute("data-active", "true");
 
     // Only the active tab has a page; the other one is built on first click.
@@ -111,6 +114,64 @@ test.describe("tab window, change highlighting and live comments", () => {
       type: "review.completed",
       relativePath: "first-doc.md",
     });
+  });
+
+  test("lists every open document in a side panel that hides and stays hidden @smoke", async ({
+    page,
+    request,
+  }) => {
+    const paths = Array.from({ length: 10 }, (_, index) =>
+      writeProjectFile(
+        projectDir,
+        `revisiones/doc-${index + 1}.md`,
+        index === 3
+          ? "# Blocking: pick a date\n"
+          : `# Document number ${index + 1}\n`,
+      ),
+    );
+    const opened = await request.post("/api/tabs/open", {
+      data: {
+        tabs: paths.map((tabPath) => ({ path: tabPath })),
+        now: true,
+        windowId: crypto.randomUUID(),
+      },
+    });
+    const { url } = (await opened.json()) as { url?: string };
+    await page.goto(url as string);
+
+    const panel = page.getByTestId("tab-window-panel");
+    const item = (index: number) =>
+      page.getByTestId(`tab-window-tab-${paths[index]}`);
+    await expect(panel).toBeVisible();
+    await expect(page.getByTestId("tab-window-strip")).toHaveCount(0);
+    await expect(item(9)).toContainText("Document number 10");
+    await expect(item(9)).toContainText(path.basename(projectDir));
+    await expect(
+      page.getByTestId(`tab-window-blocking-${paths[3]}`),
+    ).toBeVisible();
+
+    await item(6).click();
+    await expect(item(6)).toHaveAttribute("data-active", "true");
+    await expect(
+      page.getByTestId(`tab-window-frame-${paths[6]}`),
+    ).toBeVisible();
+
+    await page.getByTestId("tab-window-panel-toggle").click();
+    await expect(panel).toHaveCount(0);
+    await expect(page.getByTestId("tab-window-strip")).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByTestId("tab-window-strip")).toBeVisible();
+    await expect(panel).toHaveCount(0);
+
+    // The shortcut also works with the keyboard inside the document.
+    await richTextEditor(
+      page.getByTestId(`tab-window-frame-${paths[6]}`).contentFrame(),
+    ).click();
+    // The browser profile's platform decides the modifier, not this machine's.
+    const apple = await page.evaluate(() => /mac/i.test(navigator.platform));
+    await page.keyboard.press(apple ? "Meta+Shift+E" : "Control+Shift+E");
+    await expect(panel).toBeVisible();
   });
 
   test("highlights what changed since the last review and leaves no trace in the file", async ({

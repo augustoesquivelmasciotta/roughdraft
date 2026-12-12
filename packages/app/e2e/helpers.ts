@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { Page } from "@playwright/test";
+import type { FrameLocator, Page } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { createApp } from "../../server/src/index";
 
@@ -61,7 +61,7 @@ export function codeEditor(page: Page) {
   return page.getByTestId("markdown-code-editor").locator(".cm-content");
 }
 
-export function richTextEditor(page: Page) {
+export function richTextEditor(page: Page | FrameLocator) {
   return page.getByTestId("rich-text-editor").locator(".ProseMirror");
 }
 

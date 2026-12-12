@@ -58,6 +58,32 @@ export async function pollTabWindow(
   };
 }
 
+/** What the document list shows about a tab beyond what the window knows. */
+export interface TabDocumentMetadata {
+  path: string;
+  title: string | null;
+  blocking: boolean;
+}
+
+/**
+ * `POST /api/tabs/metadata`. A server without the route (or with an error)
+ * answers with nothing, and the list keeps showing file names.
+ */
+export async function fetchTabMetadata(
+  paths: string[],
+): Promise<TabDocumentMetadata[]> {
+  const res = await fetch("/api/tabs/metadata", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths }),
+  });
+  if (!res.ok) return [];
+  const payload = (await res.json()) as { documents?: unknown };
+  return Array.isArray(payload.documents)
+    ? (payload.documents as TabDocumentMetadata[])
+    : [];
+}
+
 function isTabWindowCommand(value: unknown): value is TabWindowCommand {
   if (!value || typeof value !== "object") return false;
   const command = value as Record<string, unknown>;
