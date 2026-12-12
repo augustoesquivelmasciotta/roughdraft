@@ -1,17 +1,32 @@
-import { Check, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { closeOrcaTabOnServer } from "./api-backend";
 import { getPathLeaf, TAB_WINDOW_PATH } from "./app-navigation";
+import { isApplePlatform } from "./comment-shortcuts";
 import { Button } from "./components/ui/button";
 import { cn } from "./lib/utils";
+import {
+  BlockingMark,
+  TabPanel,
+  TabPanelToggle,
+  TabStateMark,
+} from "./TabPanel";
+import {
+  getDocumentFileTitle,
+  isBlockingTitle,
+  readTabPanelOpen,
+  writeTabPanelOpen,
+} from "./tab-panel";
 import {
   REVIEW_DELIVERED_MESSAGE,
   readTabMessage,
   TAB_STATE_MESSAGE,
 } from "./tab-protocol";
 import {
+  fetchTabMetadata,
   pollTabWindow,
   TAB_WINDOW_POLL_INTERVAL_MS,
+  type TabDocumentMetadata,
   type TabWindowCommand,
 } from "./tab-window-client";
 
@@ -115,6 +130,45 @@ function nextUnfinishedPath(tabs: TabEntry[], fromPath: string | null) {
   return null;
 }
 
+/** Cmd/Ctrl+Shift+E: free in the rich-text editor and in the code editor. */
+function isTabPanelShortcut(event: KeyboardEvent, apple: boolean) {
+  return (
+    event.key.toLowerCase() === "e" &&
+    event.shiftKey &&
+    !event.altKey &&
+    (apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+  );
+}
+
+/** Titles and blocking marks, asked again whenever the set of tabs changes. */
+function useTabMetadata(paths: string[]) {
+  const [metadata, setMetadata] = useState<Record<string, TabDocumentMetadata>>(
+    {},
+  );
+  const pathsKey = paths.join("\n");
+
+  useEffect(() => {
+    if (!pathsKey) return;
+    let cancelled = false;
+    fetchTabMetadata(pathsKey.split("\n"))
+      .then((documents) => {
+        if (cancelled) return;
+        setMetadata((current) => ({
+          ...current,
+          ...Object.fromEntries(documents.map((item) => [item.path, item])),
+        }));
+      })
+      .catch((error) => {
+        console.error("Failed to read the tabs' titles:", error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pathsKey]);
+
+  return metadata;
+}
+
 export function TabWindow() {
   const [initial] = useState(() =>
     readTabWindowLocation(window.location.search),
@@ -135,6 +189,22 @@ export function TabWindow() {
     initial.active ? [initial.active] : [],
   );
   const [closeFailed, setCloseFailed] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(() =>
+    readTabPanelOpen(window.innerWidth),
+  );
+  const [apple] = useState(() => isApplePlatform(window.navigator.platform));
+  const panelShortcut = apple ? "⌘⇧E" : "Ctrl+Shift+E";
+  const metadata = useTabMetadata(tabs.map((tab) => tab.path));
+  const panelItems = tabs.map((tab) => {
+    const title = metadata[tab.path]?.title ?? getDocumentFileTitle(tab.path);
+    return {
+      path: tab.path,
+      title,
+      blocking: metadata[tab.path]?.blocking === true || isBlockingTitle(title),
+      done: tab.done,
+      openThreads: tab.openThreads,
+    };
+  });
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -142,6 +212,31 @@ export function TabWindow() {
   activePathRef.current = activePath;
   const hadTabsRef = useRef(tabs.length > 0);
   const lingerTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+  const togglePanel = useCallback(() => {
+    const next = !panelOpenRef.current;
+    panelOpenRef.current = next;
+    writeTabPanelOpen(next);
+    setPanelOpen(next);
+  }, []);
+
+  const handleShortcut = useCallback(
+    (event: KeyboardEvent) => {
+      if (!isTabPanelShortcut(event, apple)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) togglePanel();
+    },
+    [apple, togglePanel],
+  );
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleShortcut, { capture: true });
+    return () =>
+      window.removeEventListener("keydown", handleShortcut, { capture: true });
+  }, [handleShortcut]);
 
   const activate = useCallback((path: string) => {
     setActivePath(path);
@@ -336,92 +431,114 @@ export function TabWindow() {
   return (
     <main
       data-testid="tab-window"
-      className="flex h-screen min-w-0 flex-col overflow-hidden bg-[#FCFCFC] text-slate-950 dark:bg-background dark:text-slate-50"
+      className="flex h-screen min-w-0 overflow-hidden bg-[#FCFCFC] text-slate-950 dark:bg-background dark:text-slate-50"
     >
-      <div
-        data-testid="tab-window-strip"
-        role="tablist"
-        aria-label="Documents under review"
-        className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-stone-200 bg-stone-50 px-2 py-1.5 dark:border-slate-800 dark:bg-slate-900"
-      >
-        {tabs.map((tab) => {
-          const isActive = tab.path === activePath;
-          const name = getPathLeaf(tab.path) ?? tab.path;
-          return (
-            <div
-              key={tab.path}
-              className={cn(
-                "flex min-w-0 max-w-64 shrink-0 items-center gap-1 rounded-[7px] border border-transparent pl-2.5 pr-1 text-sm",
-                isActive
-                  ? "border-stone-300 bg-white text-stone-950 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-50"
-                  : "text-stone-600 hover:bg-stone-100 dark:text-slate-300 dark:hover:bg-slate-800/60",
-              )}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                title={tab.path}
-                data-testid={`tab-window-tab-${tab.path}`}
-                data-active={isActive ? "true" : "false"}
-                className="flex min-w-0 items-center gap-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-950/25 dark:focus-visible:ring-slate-50/30"
-                onClick={() => activate(tab.path)}
-              >
-                <span className="truncate">{name}</span>
-                {tab.done ? (
-                  <Check
-                    data-testid={`tab-window-done-${tab.path}`}
-                    aria-label="Review delivered"
-                    className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
-                  />
-                ) : tab.openThreads > 0 ? (
-                  <span
-                    data-testid={`tab-window-open-${tab.path}`}
-                    role="img"
-                    aria-label={`${tab.openThreads} open threads`}
-                    className="size-1.5 shrink-0 rounded-full bg-amber-500"
-                  />
-                ) : null}
-              </button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={`Close ${name}`}
-                data-testid={`tab-window-close-${tab.path}`}
-                onClick={() => removeTab(tab.path, false)}
-              >
-                <X />
-              </Button>
-            </div>
-          );
-        })}
-      </div>
-      <div className="relative min-h-0 flex-1">
-        {tabs.length === 0 ? (
-          <div
-            data-testid="tab-window-empty"
-            className="flex h-full items-center justify-center px-6 text-center text-sm text-slate-500 dark:text-slate-400"
-          >
-            {closeFailed
-              ? "All reviews are done. Close this tab from the tab bar."
-              : "Waiting for documents to review."}
-          </div>
-        ) : null}
-        {tabs
-          .filter((tab) => activated.includes(tab.path))
-          .map((tab) => (
-            <iframe
-              key={tab.path}
-              data-testid={`tab-window-frame-${tab.path}`}
-              title={getPathLeaf(tab.path) ?? tab.path}
-              src={buildTabFrameUrl(tab.path, tab.label, tab.since)}
-              className={cn(
-                "absolute inset-0 size-full border-0",
-                tab.path !== activePath && "hidden",
-              )}
+      {panelOpen ? (
+        <TabPanel
+          items={panelItems}
+          activePath={activePath}
+          shortcut={panelShortcut}
+          onActivate={activate}
+          onClose={(path) => removeTab(path, false)}
+          onToggle={togglePanel}
+        />
+      ) : null}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {panelOpen ? null : (
+          <div className="flex shrink-0 items-center gap-1 border-b border-stone-200 bg-stone-50 px-2 py-1.5 dark:border-slate-800 dark:bg-slate-900">
+            <TabPanelToggle
+              open={false}
+              shortcut={panelShortcut}
+              onToggle={togglePanel}
             />
-          ))}
+            <div
+              data-testid="tab-window-strip"
+              role="tablist"
+              aria-label="Documents under review"
+              className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+            >
+              {panelItems.map((tab) => {
+                const isActive = tab.path === activePath;
+                const name = getPathLeaf(tab.path) ?? tab.path;
+                return (
+                  <div
+                    key={tab.path}
+                    className={cn(
+                      "flex min-w-0 max-w-64 shrink-0 items-center gap-1 rounded-[7px] border border-transparent pl-2.5 pr-1 text-sm",
+                      isActive
+                        ? "border-stone-300 bg-white text-stone-950 shadow-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-50"
+                        : "text-stone-600 hover:bg-stone-100 dark:text-slate-300 dark:hover:bg-slate-800/60",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      title={tab.path}
+                      data-testid={`tab-window-tab-${tab.path}`}
+                      data-active={isActive ? "true" : "false"}
+                      data-blocking={tab.blocking ? "true" : "false"}
+                      className="flex min-w-0 items-center gap-1.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-950/25 dark:focus-visible:ring-slate-50/30"
+                      onClick={() => activate(tab.path)}
+                    >
+                      {tab.blocking ? <BlockingMark path={tab.path} /> : null}
+                      <span className="truncate">{name}</span>
+                      <TabStateMark
+                        path={tab.path}
+                        done={tab.done}
+                        openThreads={tab.openThreads}
+                      />
+                    </button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={`Close ${name}`}
+                      data-testid={`tab-window-close-${tab.path}`}
+                      onClick={() => removeTab(tab.path, false)}
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+        <div className="relative min-h-0 flex-1">
+          {tabs.length === 0 ? (
+            <div
+              data-testid="tab-window-empty"
+              className="flex h-full items-center justify-center px-6 text-center text-sm text-slate-500 dark:text-slate-400"
+            >
+              {closeFailed
+                ? "All reviews are done. Close this tab from the tab bar."
+                : "Waiting for documents to review."}
+            </div>
+          ) : null}
+          {tabs
+            .filter((tab) => activated.includes(tab.path))
+            .map((tab) => (
+              <iframe
+                key={tab.path}
+                data-testid={`tab-window-frame-${tab.path}`}
+                title={getPathLeaf(tab.path) ?? tab.path}
+                src={buildTabFrameUrl(tab.path, tab.label, tab.since)}
+                // Keys pressed in a document stay in its frame.
+                onLoad={(event) =>
+                  event.currentTarget.contentWindow?.addEventListener(
+                    "keydown",
+                    handleShortcut,
+                    { capture: true },
+                  )
+                }
+                className={cn(
+                  "absolute inset-0 size-full border-0",
+                  tab.path !== activePath && "hidden",
+                )}
+              />
+            ))}
+        </div>
       </div>
     </main>
   );
