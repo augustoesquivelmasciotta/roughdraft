@@ -3,9 +3,10 @@
  * changed on disk while the page was open (an agent's write, `roughdraft
  * reply`, another editor).
  *
- * The page never shows outside changes by itself: they load on the next
- * reload. Until then every save merges the draft onto what is on disk, so
- * the save keeps the outside change and the draft both.
+ * The page shows outside changes only on the next reload, except agent
+ * replies, which join the page at once (live-replies.ts). Until then every
+ * save merges the draft onto what is on disk, so the save keeps the outside
+ * change and the draft both.
  *
  * - `base`: the text the draft started from (what the page loaded or last
  *   saved from the editor).
@@ -66,7 +67,26 @@ function renameReviewId(markdown: string, from: string, to: string): string {
     );
 }
 
-function nextFreeId(prefix: string, taken: Set<string>): string {
+/** Renames several review ids at once, so ids can also trade places. */
+export function renameReviewIds(
+  markdown: string,
+  renames: ReadonlyMap<string, string>,
+): string {
+  let renamed = markdown;
+  // Through placeholders: `c2` to `c3` must not catch the `c3` that moves on.
+  const placeholders = [...renames].map(
+    ([from, to], index) => [from, `rdrename${index}x`, to] as const,
+  );
+  for (const [from, placeholder] of placeholders) {
+    renamed = renameReviewId(renamed, from, placeholder);
+  }
+  for (const [, placeholder, to] of placeholders) {
+    renamed = renameReviewId(renamed, placeholder, to);
+  }
+  return renamed;
+}
+
+export function nextFreeId(prefix: string, taken: Set<string>): string {
   let max = 0;
   for (const id of taken) {
     const match = id.match(/^([A-Za-z_-]*)(\d+)$/);

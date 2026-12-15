@@ -66,6 +66,8 @@ roughdraft status
 roughdraft stop
 ```
 
+While a document is open, an agent's replies to its comment threads (`roughdraft reply <path> --to <id> "..."`) show up in the page at once. Other changes made to the file from outside wait for a reload (Cmd+R). The page remembers whether each document was left in Editing, Suggesting or Viewing; `roughdraft mode <path> [editing|suggesting|viewing]` reads or sets it.
+
 `roughdraft status` also names each document open in a tab and the session label it was opened with (`Session: no label given` when `open` ran without `--label`). `roughdraft status <path>` reports that document's open threads (every comment, reply and suggestion not marked resolved, with their ids) and the last time the server saved it while a tab had it open, or says the path is not open. The open-thread count is the one the review loop clears, so `Open threads: 0` and a `threads-cleared` Done Reviewing agree. With `--json` the same facts come under `documents` and `document`; the MCP tool `roughdraft_get_open_documents` returns the same list.
 
 `roughdraft open` will reuse the running server and auto-start it if needed. You can also use `roughdraft ./path/to/file.md` as a shortcut when the input clearly looks like a path.

@@ -3,6 +3,7 @@ import {
   type CompleteReviewOptions,
   type CompleteReviewResult,
   type DocumentBaseline,
+  type DocumentInteractionMode,
   type MarkdownFileChangeEvent,
   MarkdownFileConflictError,
   type Page,
@@ -93,6 +94,39 @@ export class ApiBackend implements StorageBackend {
   // Why not an event stream: a browser allows 6 connections per server, shared
   // by every tab, and a stream holds one for as long as the tab lives. A few
   // open tabs used them all, and a later save request waited forever.
+  async getDocumentMode(
+    relativePath: string,
+  ): Promise<DocumentInteractionMode | null> {
+    const res = await fetch(
+      this.buildUrl("/api/document-mode", { path: relativePath }),
+    );
+    if (!res.ok) return null;
+
+    const payload = (await res.json()) as {
+      mode?: DocumentInteractionMode | null;
+    };
+    return payload.mode ?? null;
+  }
+
+  async setDocumentMode(
+    relativePath: string,
+    mode: DocumentInteractionMode,
+  ): Promise<void> {
+    const res = await fetch(
+      this.buildUrl("/api/document-mode", { path: relativePath }),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, projectPath: this.info.projectPath }),
+        // A Cmd+R right after picking a mode must not cancel the write.
+        keepalive: true,
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to save the document mode: ${res.status}`);
+    }
+  }
+
   watchMarkdownFile(
     relativePath: string,
     onChange: (event: MarkdownFileChangeEvent) => void,

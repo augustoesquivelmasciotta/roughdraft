@@ -22,6 +22,7 @@ import {
   resolveOrcaTarget,
   runOrcaCommand,
 } from "./orca.js";
+import { isDocumentMode } from "./document-mode.js";
 import { findAvailablePort } from "./ports.js";
 import { replyToComment } from "./review-comments.js";
 import {
@@ -56,6 +57,7 @@ const KNOWN_COMMANDS = [
   "reply",
   "tabs",
   "changes",
+  "mode",
   "mcp",
   "doctor",
   "help",
@@ -1027,6 +1029,7 @@ function printHelp(log: (message: string) => void) {
     "  tabs               List the window's tabs and queue; add, focus, close, release",
   );
   log("  changes <path>     List what changed in a document since a baseline");
+  log("  mode <path> [<m>]  Show or set a document's editing mode");
   log("  reply <path>       Reply to a comment in a document");
   log("  mcp                Start the experimental stdio MCP server");
   log("  doctor [path]      Diagnose setup or validate Markdown");
@@ -1375,6 +1378,17 @@ function printCommandHelp(
     log(
       "Exit 0 with the changes listed (or none), 1 when there is no baseline.",
     );
+    return;
+  }
+
+  if (command === "mode") {
+    log("Usage:");
+    log("  roughdraft mode <path> [editing|suggesting|viewing] [--json]");
+    log("");
+    log("The mode the document opens in, the same one the page's mode menu");
+    log("sets. With no mode, shows the saved one; a document with none opens");
+    log("suggesting. A page already open takes a new one on reload. Same as");
+    log("the MCP roughdraft_document_mode tool.");
     return;
   }
 
@@ -3496,6 +3510,83 @@ async function runChanges(
   return 0;
 }
 
+const MODE_USAGE =
+  "Usage: roughdraft mode <path> [editing|suggesting|viewing] [--json]";
+
+/** `roughdraft mode <path> [<mode>]`: the mode a document opens in. */
+async function runMode(
+  deps: CliDependencies,
+  args: string[],
+  globalJson: boolean,
+): Promise<number> {
+  let options: ParsedCommandOptions;
+  try {
+    options = parseCommandOptions(args, {});
+  } catch (error) {
+    deps.error(error instanceof Error ? error.message : "Invalid usage.");
+    return USAGE_ERROR;
+  }
+  if (options.help) {
+    printCommandHelp("mode", deps.log);
+    return 0;
+  }
+  const [documentArg, mode, ...extra] = options.positionals;
+  if (
+    !documentArg ||
+    extra.length > 0 ||
+    (mode !== undefined && !isDocumentMode(mode))
+  ) {
+    deps.error(MODE_USAGE);
+    return USAGE_ERROR;
+  }
+  const json = globalJson || options.json;
+  deps = applyCliEnvOverrides(deps, options);
+
+  const absolutePath = path.resolve(deps.cwd, documentArg);
+  if (!isMarkdownPath(absolutePath)) {
+    deps.error(`Roughdraft can only read .md files: ${absolutePath}`);
+    return 1;
+  }
+  if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+    deps.error(`Markdown file not found: ${absolutePath}`);
+    return 1;
+  }
+
+  const projectDir = path.dirname(absolutePath);
+  const ensured = await ensureServerRunning(deps, { projectDir });
+  const url = new URL(
+    "/api/document-mode",
+    buildPublicBaseUrl(ensured.server.port),
+  );
+  url.searchParams.set("projectPath", projectDir);
+  url.searchParams.set("path", path.basename(absolutePath));
+
+  const response = await deps.fetchImpl(url, {
+    ...(mode === undefined
+      ? {}
+      : {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode }),
+        }),
+    signal: AbortSignal.timeout(TABS_API_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    deps.error(
+      `The server answered ${response.status}. An older server may still be running: \`roughdraft stop\`, then try again.`,
+    );
+    return 1;
+  }
+  const saved = ((await response.json()) as { mode?: string | null }).mode;
+
+  if (json) {
+    emitJson(deps.log, { documentPath: absolutePath, mode: saved ?? null });
+  } else {
+    deps.log(saved ?? "suggesting (default, none saved)");
+  }
+  return 0;
+}
+
 const REPLY_USAGE =
   "Usage: roughdraft reply <path> --to <id> [--by <name>] [--json] <text...>";
 
@@ -4516,6 +4607,10 @@ export async function runCli(
 
     if (command === "changes") {
       return runChanges(deps, rest, parsed.global.json);
+    }
+
+    if (command === "mode") {
+      return runMode(deps, rest, parsed.global.json);
     }
 
     return USAGE_ERROR;

@@ -56,6 +56,8 @@ export interface BackendInfo {
   originPath?: string;
 }
 
+export type DocumentInteractionMode = "viewing" | "suggesting" | "editing";
+
 export interface StorageBackend {
   info: BackendInfo;
   canManageProjects: boolean;
@@ -87,6 +89,17 @@ export interface StorageBackend {
   ): Promise<DocumentBaseline | null>;
   /** Puts the document back to how it was when this review round started. */
   restoreReviewRound?(relativePath: string): Promise<Page>;
+  /**
+   * The mode the document was last left in (also `roughdraft mode`); null
+   * when none was picked. Only the local server keeps it.
+   */
+  getDocumentMode?(
+    relativePath: string,
+  ): Promise<DocumentInteractionMode | null>;
+  setDocumentMode?(
+    relativePath: string,
+    mode: DocumentInteractionMode,
+  ): Promise<void>;
   /**
    * Closes the Orca browser tab showing `pageUrl`. Orca tabs ignore
    * `window.close()`, so the page asks the local server to do it. Resolves

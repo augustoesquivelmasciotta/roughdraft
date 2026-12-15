@@ -3524,6 +3524,32 @@ describe("cli", () => {
       });
     });
 
+    describe("mode", () => {
+      it("sets a document's mode and reads it back", async () => {
+        const test = createTestDependencies();
+        const a = path.join(projectDir, "plan.md");
+        fs.writeFileSync(a, "# Plan\n");
+
+        expect(await runCli(["mode", a], test.deps)).toBe(0);
+        expect(test.logs.at(-1)).toBe("suggesting (default, none saved)");
+
+        expect(await runCli(["mode", a, "editing"], test.deps)).toBe(0);
+        test.logs.length = 0;
+        expect(await runCli(["mode", a, "--json"], test.deps)).toBe(0);
+        expect(parseOnlyJsonLog(test.logs)).toEqual({
+          documentPath: a,
+          mode: "editing",
+        });
+      });
+
+      it("refuses a mode that does not exist", async () => {
+        const test = createTestDependencies();
+
+        expect(await runCli(["mode", "plan.md", "reading"], test.deps)).toBe(2);
+        expect(test.errors[0]).toContain("Usage: roughdraft mode");
+      });
+    });
+
     it("refuses --loop and --comments with several files", async () => {
       const test = createTestDependencies();
       const a = write("a.md");
