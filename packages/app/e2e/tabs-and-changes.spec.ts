@@ -3,11 +3,13 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { replyToComment } from "../../server/src/review-comments";
 import {
+  codeEditor,
   createMarkdownProject,
   installCloseWindowRecorder,
   openMarkdownFile,
   readProjectFile,
   removeMarkdownProject,
+  rewriteInCodeEditor,
   richTextEditor,
   selectRichText,
   writeProjectFile,
@@ -261,7 +263,7 @@ test.describe("tab window, change highlighting and live comments", () => {
     expect(saved).toContain("A brand new fourth paragraph was added");
   });
 
-  test("delivers a live comment to the watch and shows the agent reply only after a reload", async ({
+  test("delivers a live comment to the watch and shows the agent reply at once @smoke", async ({
     page,
     request,
   }) => {
@@ -312,19 +314,191 @@ test.describe("tab window, change highlighting and live comments", () => {
     });
     expect(reply.parentId).toBe("c1");
 
-    // The user asked to see replies only after Cmd+R, never by themselves.
+    // The reply shows by itself, and a reply alone leaves nothing to reload.
     const rail = page.getByTestId("document-review-rail");
-    await page.waitForTimeout(2_000);
-    await expect(rail).not.toContainText("Reworded it in the next paragraph.");
+    await expect(rail).toContainText("Reworded it in the next paragraph.");
     await expect(rail).toContainText(commentText);
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toHaveCount(0);
+  });
+
+  test("shows a reply live while a text edit from outside waits for Cmd+R", async ({
+    page,
+  }) => {
+    const relativePath = "reply-and-edit.md";
+    const filePath = writeProjectFile(
+      projectDir,
+      relativePath,
+      [
+        "# Reply And Edit",
+        "",
+        "First paragraph with target text to review.",
+        "",
+        "Second paragraph the agent will fix.",
+        "",
+      ].join("\n"),
+    );
+
+    await openMarkdownFile(page, filePath);
+    await selectRichText(page, "target text");
+    await page.getByTestId("selection-menu-action-comment").click();
+    await page.getByTestId("comment-rail-c1-editor").fill("Fix the second.");
+    await page.getByTestId("comment-rail-c1-action-save").click();
+    await expect
+      .poll(() => readProjectFile(projectDir, relativePath))
+      .toContain("Fix the second.");
+
+    // The agent edits the text and then answers in the thread.
+    fs.writeFileSync(
+      filePath,
+      readProjectFile(projectDir, relativePath).replace(
+        "Second paragraph the agent will fix.",
+        "Second paragraph, fixed by the agent.",
+      ),
+    );
+    replyToComment(filePath, { parentId: "c1", message: "Fixed it." });
+
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Fixed it.");
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toBeVisible();
+    await expect(richTextEditor(page)).toContainText(
+      "Second paragraph the agent will fix.",
+    );
 
     await page.reload();
+    await expect(richTextEditor(page)).toContainText(
+      "Second paragraph, fixed by the agent.",
+    );
     await expect(page.getByTestId("document-review-rail")).toContainText(
-      "Reworded it in the next paragraph.",
+      "Fixed it.",
     );
   });
 
-  test("an agent write while the user types changes nothing on screen, and the save keeps both", async ({
+  const commentedDoc = [
+    "# Thread",
+    "",
+    "Intro paragraph.{>>Is this right?<<}{#c1}",
+    "",
+    "Last paragraph.",
+    "",
+    "---",
+    "comments:",
+    "  c1:",
+    "    by: user",
+    '    at: "2026-11-30T10:00:00.000Z"',
+    "",
+  ].join("\n");
+
+  test("does not bring back a reply the reviewer deleted in code view", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(projectDir, "drop.md", commentedDoc);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    await expect(rail).toContainText("Yes, it is.");
+
+    await page.getByLabel("Switch to code view").click();
+    await expect(codeEditor(page)).toContainText("Yes, it is.");
+    await rewriteInCodeEditor(page, commentedDoc);
+
+    await expect
+      .poll(() => readProjectFile(projectDir, "drop.md"))
+      .toBe(commentedDoc);
+    await expect(codeEditor(page)).not.toContainText("Yes, it is.");
+  });
+
+  test("shows a reply written during code view once rich text is back", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(projectDir, "later.md", commentedDoc);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    await page.getByLabel("Switch to code view").click();
+    await expect(codeEditor(page)).toContainText("Intro paragraph.");
+
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    const notice = page.getByTestId("document-changed-outside-notice");
+    await expect(notice).toBeVisible();
+
+    await page.getByLabel("Switch to rich text view").click();
+    await expect(rail).toContainText("Yes, it is.");
+    await expect(notice).toHaveCount(0);
+    // It stays once the editor has settled, and the file keeps it once.
+    await richTextEditor(page).focus();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" More.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "later.md"))
+      .toContain("More.");
+    await expect(rail).toContainText("Yes, it is.");
+    expect(
+      readProjectFile(projectDir, "later.md").match(/Yes, it is\./g),
+    ).toHaveLength(1);
+  });
+
+  test("keeps a shown reply through undo on an inline-attribute document", async ({
+    page,
+  }) => {
+    const inline = [
+      "# Inline",
+      "",
+      'Intro paragraph.{>>Is this right?<<}{id="c1" by="user" at="2026-11-30T10:00:00.000Z"}',
+      "",
+      "Last paragraph.",
+      "",
+    ].join("\n");
+    const filePath = writeProjectFile(projectDir, "inline.md", inline);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    await richTextEditor(page).getByText("Last paragraph.").click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" Typed.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "inline.md"))
+      .toContain("Typed.");
+
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    await expect(rail).toContainText("Yes, it is.");
+
+    // Undo takes back the typing, never the reply.
+    await page.keyboard.press(
+      process.platform === "darwin" ? "Meta+Z" : "Control+Z",
+    );
+    await expect(richTextEditor(page)).not.toContainText("Typed.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "inline.md"))
+      .not.toContain("Typed.");
+    expect(readProjectFile(projectDir, "inline.md")).toContain("Yes, it is.");
+    await expect(rail).toContainText("Yes, it is.");
+  });
+
+  test("keeps the editing mode across a reload @smoke", async ({ page }) => {
+    const filePath = writeProjectFile(projectDir, "mode.md", "# Mode\n");
+    const other = writeProjectFile(projectDir, "other-mode.md", "# Other\n");
+
+    await openMarkdownFile(page, filePath);
+    const trigger = page.getByTestId("document-mode-trigger");
+    await expect(trigger).toContainText("Suggesting");
+    await trigger.click();
+    await page.getByTestId("document-mode-option-editing").click();
+    await expect(trigger).toContainText("Editing");
+
+    await page.reload();
+    await expect(trigger).toContainText("Editing");
+
+    // Each document keeps its own.
+    await openMarkdownFile(page, other);
+    await expect(trigger).toContainText("Suggesting");
+  });
+
+  test("an agent write while the user types leaves the text and the draft alone, and the save keeps both", async ({
     page,
   }) => {
     const relativePath = "typing.md";
@@ -366,6 +540,7 @@ test.describe("tab window, change highlighting and live comments", () => {
       message: "Yes, it is right.",
     });
     expect(reply.id).toBe("c2");
+    const rail = page.getByTestId("document-review-rail");
     fs.writeFileSync(
       filePath,
       readProjectFile(projectDir, relativePath).replace(
@@ -377,6 +552,7 @@ test.describe("tab window, change highlighting and live comments", () => {
     await expect(
       page.getByTestId("document-changed-outside-notice"),
     ).toBeVisible();
+    await expect(rail).toContainText("Yes, it is right.");
     await page.keyboard.type(" thought.");
     await expect(draft).toHaveValue("My second thought.");
     await expect(richTextEditor(page)).toContainText(
@@ -389,10 +565,9 @@ test.describe("tab window, change highlighting and live comments", () => {
       .poll(() => readProjectFile(projectDir, relativePath))
       .toContain("My second thought.");
     const saved = readProjectFile(projectDir, relativePath);
-    expect(saved).toContain("Yes, it is right.");
+    expect(saved.match(/Yes, it is right\./g)).toHaveLength(1);
     expect(saved).toContain("Second paragraph, fixed by the agent.");
-    const rail = page.getByTestId("document-review-rail");
-    await expect(rail).not.toContainText("Yes, it is right.");
+    await expect(rail).toContainText("Yes, it is right.");
     await expect(richTextEditor(page)).not.toContainText("fixed by the agent");
 
     // Cmd+R shows everything together.

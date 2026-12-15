@@ -7,6 +7,7 @@ import {
   extractRoughdraftReviewIndex,
   markRoughdraftResolved,
 } from "@roughdraft/rfm";
+import { DOCUMENT_MODES, isDocumentMode } from "./document-mode.js";
 import { resolveOrcaTarget } from "./orca.js";
 import { replyToComment } from "./review-comments.js";
 import { DEFAULT_COMMENT_BATCH_WINDOW_MS } from "./review-events.js";
@@ -182,6 +183,20 @@ const tools: ToolDefinition[] = [
       type: "object",
       additionalProperties: false,
       properties: {},
+    },
+  },
+  {
+    name: "roughdraft_document_mode",
+    description:
+      "Show or set the mode a Markdown file opens in (editing, suggesting or viewing), the same setting as the page's mode menu and `roughdraft mode`. Omit mode to read it; null means none saved, which opens suggesting. A page already open takes a new mode on reload.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["documentPath"],
+      properties: {
+        documentPath: { type: "string" },
+        mode: { type: "string", enum: [...DOCUMENT_MODES] },
+      },
     },
   },
   {
@@ -612,6 +627,27 @@ export async function callTool(
     return { ...payload, done: doneReason !== null, doneReason };
   }
 
+  if (name === "roughdraft_document_mode") {
+    const documentPath = requireDocumentPath(args);
+    const mode = args.mode;
+    if (mode !== undefined && !isDocumentMode(mode)) {
+      throw new Error("mode must be editing, suggesting or viewing.");
+    }
+    const server = await requireServer(env, fetchImpl, documentPath);
+    const route = `/api/document-mode?${new URLSearchParams({
+      projectPath: path.dirname(documentPath),
+      path: path.basename(documentPath),
+    })}`;
+    const saved = (await tabsApi(
+      server,
+      fetchImpl,
+      mode === undefined ? "GET" : "PUT",
+      route,
+      mode === undefined ? undefined : { mode },
+    )) as { mode: string | null };
+    return { documentPath, mode: saved.mode };
+  }
+
   if (name === "roughdraft_reply_to_comment") {
     const documentPath = requireDocumentPath(args);
     const parentId = requireString(args, "parentId");
@@ -677,7 +713,7 @@ async function requireServer(
 async function tabsApi(
   server: { url: string },
   fetchImpl: typeof fetch,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT",
   route: string,
   body?: unknown,
 ): Promise<unknown> {

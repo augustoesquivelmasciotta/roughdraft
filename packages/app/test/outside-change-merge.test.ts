@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getCriticMarkdownCommentIds } from "../src/critic-markup";
+import { getCriticMarkdownComments } from "../src/critic-markup";
 import { mergeOutsideChange } from "../src/outside-change-merge";
 
 // A review document the page opened: one comment by the user.
@@ -61,11 +61,9 @@ describe("mergeOutsideChange", () => {
 
     expect(result.status).toBe("merged");
     if (result.status !== "merged") return;
-    expect([...getCriticMarkdownCommentIds(result.markdown)].sort()).toEqual([
-      "c1",
-      "c2",
-      "c3",
-    ]);
+    expect(
+      [...getCriticMarkdownComments(result.markdown).keys()].sort(),
+    ).toEqual(["c1", "c2", "c3"]);
     expect(result.markdown).toContain("body: Yes, it is.");
     expect(result.markdown).toContain("Second card{>>Typo?<<}{#c3}");
   });
@@ -97,11 +95,9 @@ describe("mergeOutsideChange", () => {
     at: "2026-11-30T10:05:00.000Z"
     re: c1`,
     );
-    expect([...getCriticMarkdownCommentIds(result.markdown)].sort()).toEqual([
-      "c1",
-      "c2",
-      "c3",
-    ]);
+    expect(
+      [...getCriticMarkdownComments(result.markdown).keys()].sort(),
+    ).toEqual(["c1", "c2", "c3"]);
   });
 
   it("keeps a comment the user deleted deleted", () => {

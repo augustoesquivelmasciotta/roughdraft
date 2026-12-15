@@ -10,6 +10,7 @@ import {
 } from "@roughdraft/rfm";
 import express, { type Express, type Request, type Response } from "express";
 import { resolveDocumentBaseline } from "./document-baseline.js";
+import { DocumentModeStore, isDocumentMode } from "./document-mode.js";
 import {
   hasNonLoopbackHost,
   isLoopbackHost,
@@ -517,6 +518,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const reviewRounds = new ReviewRoundStore(
     path.join(stateDir, "review-rounds"),
   );
+  const documentModes = new DocumentModeStore(
+    path.join(stateDir, "document-modes"),
+  );
   const remoteSessions = new Map<string, RemoteSession>();
 
   const publicOrigin = `http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`;
@@ -850,6 +854,28 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
         error: `Could not record the review completion (${stage})`,
       });
     }
+  });
+
+  app.get("/api/document-mode", (req, res) => {
+    const target = markdownPathFromRequest(req, res);
+    if (!target) return;
+
+    res.json({ mode: documentModes.get(target.absolutePath) });
+  });
+
+  app.put("/api/document-mode", (req, res) => {
+    const target = markdownPathFromRequest(req, res);
+    if (!target) return;
+
+    const mode = req.body?.mode;
+    if (!isDocumentMode(mode)) {
+      res
+        .status(400)
+        .json({ error: "mode must be editing, suggesting or viewing" });
+      return;
+    }
+    documentModes.set(target.absolutePath, mode);
+    res.json({ mode });
   });
 
   app.get("/api/review-round", (req, res) => {

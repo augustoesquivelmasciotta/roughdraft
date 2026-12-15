@@ -61,9 +61,14 @@ import {
   resolveAnchoredRailLayouts,
 } from "./document-comments";
 import { cn } from "./lib/utils";
+import { graftReplies, type LiveReply } from "./live-replies";
 import { watchOpenRequests } from "./open-requests";
 import { mergeOutsideChange } from "./outside-change-merge";
-import type { DocumentSaveState } from "./PageCard";
+import type {
+  DocumentInteractionMode,
+  DocumentSaveController,
+  DocumentSaveState,
+} from "./PageCard";
 import { PreviewBackend } from "./preview-backend";
 import { RoughdraftFormatDemo } from "./RoughdraftFormatDemo";
 import {
@@ -1495,6 +1500,18 @@ export function App() {
   return <DocumentApp />;
 }
 
+interface SavedDraft {
+  saved: Page | undefined;
+  /** What went to disk: the draft merged onto the file. */
+  written: string;
+  /** The draft, with any reply that showed up while it was being saved. */
+  draft: string;
+  /** The file holds outside changes the draft does not. */
+  keptOutside: boolean;
+  /** The file was read again, newer than this write, while it was in flight. */
+  overtaken: boolean;
+}
+
 function DocumentApp() {
   const initialRequestedPathState = getRequestedPathState();
   const [requestedPathState] = useState(initialRequestedPathState);
@@ -1526,6 +1543,9 @@ function DocumentApp() {
   const [documentEditorViewMode, setDocumentEditorViewMode] = useState(() =>
     getDocumentEditorViewModeFromLocation("rich-text"),
   );
+  // The mode the document was last left in; read before the editor shows.
+  const [documentInteractionMode, setDocumentInteractionMode] =
+    useState<DocumentInteractionMode | null>(null);
   const backendRef = useRef<StorageBackend | null>(null);
   const documentPageRef = useRef<Page | null>(null);
   const activeDocumentPathRef = useRef<string | null>(activeDocumentPath);
@@ -1534,11 +1554,24 @@ function DocumentApp() {
   const documentDraftContentRef = useRef<string | null>(null);
   // What is on disk now. It runs ahead of `documentPage` (what the editor
   // started from) when the file changed outside the page: those changes wait
-  // for a reload, and every save merges the draft onto them.
+  // for a reload, and every save merges the draft onto them. Agent replies are
+  // the exception: they join the page at once, and both texts.
   const diskDocumentRef = useRef<Pick<Page, "content" | "version"> | null>(
     null,
   );
   const [documentChangedOutside, setDocumentChangedOutside] = useState(false);
+  // What the next merge starts from: the page's text, plus the agent replies
+  // shown since.
+  const mergeBaseRef = useRef<string | null>(null);
+  // The agent replies shown since the load, in the order they showed up.
+  const shownRepliesRef = useRef<LiveReply[]>([]);
+  const saveControllerRef = useRef<DocumentSaveController | null>(null);
+  const handleSaveControllerChange = useCallback(
+    (controller: DocumentSaveController | null) => {
+      saveControllerRef.current = controller;
+    },
+    [],
+  );
 
   backendRef.current = backend;
   documentPageRef.current = documentPage;
@@ -1556,21 +1589,70 @@ function DocumentApp() {
       content: nextDocument.content,
       version: nextDocument.version,
     };
+    mergeBaseRef.current = nextDocument.content;
+    shownRepliesRef.current = [];
   }, []);
 
-  // A save wrote `written` (the draft merged onto disk) for the draft
-  // `draft`. The editor keeps showing the draft; disk moves on.
-  const commitSavedDraft = useCallback(
-    (saved: Page, draft: string, written: string) => {
-      const editorDocument = { ...saved, content: draft };
-      setDocumentPage(editorDocument);
-      documentPageRef.current = editorDocument;
-      documentDraftContentRef.current = draft;
-      diskDocumentRef.current = { content: written, version: saved.version };
-      if (written !== draft) setDocumentChangedOutside(true);
+  // Takes in a version of the file written outside the page. Its agent
+  // replies show at once and are added to the page's texts wherever a save
+  // reads them; anything else waits for a reload.
+  const readDiskVersion = useCallback(
+    (disk: Pick<Page, "content" | "version">) => {
+      const taken = saveControllerRef.current?.applyOutsideReplies(
+        disk.content,
+      ) ?? { disk: disk.content, replies: [] };
+      diskDocumentRef.current = { content: taken.disk, version: disk.version };
+
+      if (taken.replies.length > 0) {
+        shownRepliesRef.current = [
+          ...shownRepliesRef.current,
+          ...taken.replies,
+        ];
+        if (mergeBaseRef.current !== null) {
+          mergeBaseRef.current = graftReplies(
+            mergeBaseRef.current,
+            taken.replies,
+          );
+        }
+        if (documentDraftContentRef.current !== null) {
+          documentDraftContentRef.current = graftReplies(
+            documentDraftContentRef.current,
+            taken.replies,
+          );
+        }
+      }
+
+      setDocumentChangedOutside(
+        taken.disk !== mergeBaseRef.current &&
+          taken.disk !== documentDraftContentRef.current,
+      );
     },
     [],
   );
+
+  // Replies written while the code view was up show once the rail is back.
+  const handleRepliesViewReady = useCallback(() => {
+    const disk = diskDocumentRef.current;
+    if (disk && disk.content !== mergeBaseRef.current) readDiskVersion(disk);
+  }, [readDiskVersion]);
+
+  // A save wrote `written` (the draft merged onto disk) for the draft
+  // `draft`. The editor keeps showing the draft; disk moves on.
+  const commitSavedDraft = useCallback((saved: Page, result: SavedDraft) => {
+    const editorDocument = { ...saved, content: result.draft };
+    setDocumentPage(editorDocument);
+    documentPageRef.current = editorDocument;
+    documentDraftContentRef.current = result.draft;
+    mergeBaseRef.current = result.draft;
+    // A read made while the write was in flight can be newer than it.
+    if (!result.overtaken) {
+      diskDocumentRef.current = {
+        content: result.written,
+        version: saved.version,
+      };
+    }
+    if (result.keptOutside) setDocumentChangedOutside(true);
+  }, []);
 
   // Writes the draft without losing what changed on disk since the page
   // loaded: the draft is merged onto the disk version first. A write that
@@ -1581,13 +1663,19 @@ function DocumentApp() {
       currentBackend: StorageBackend,
       relativePath: string,
       draft: string,
-    ): Promise<{ saved: Page | undefined; written: string }> => {
+    ): Promise<SavedDraft> => {
+      // Replies that show up while this runs are missing from `draft`.
+      const shownBefore = shownRepliesRef.current.length;
+      const withNewReplies = () =>
+        graftReplies(draft, shownRepliesRef.current.slice(shownBefore));
+
       for (let attempt = 0; ; attempt += 1) {
-        const base = documentPageRef.current?.content ?? draft;
+        const ours = withNewReplies();
+        const base = mergeBaseRef.current ?? draft;
         const disk = diskDocumentRef.current;
-        let written = draft;
+        let written = ours;
         if (disk && disk.content !== base) {
-          const merged = mergeOutsideChange(base, draft, disk.content);
+          const merged = mergeOutsideChange(base, ours, disk.content);
           if (merged.status === "conflict") {
             throw new MarkdownFileConflictError({
               id: documentPageRef.current?.id ?? relativePath,
@@ -1605,26 +1693,33 @@ function DocumentApp() {
             written,
             disk?.version ?? documentPageRef.current?.version,
           );
-          return { saved, written };
+          const newest = diskDocumentRef.current;
+          return {
+            saved,
+            written,
+            draft: withNewReplies(),
+            keptOutside: written !== ours,
+            overtaken: newest !== disk && newest?.version !== saved?.version,
+          };
         } catch (error) {
           if (!(error instanceof MarkdownFileConflictError) || attempt >= 2) {
             throw error;
           }
           const current = await currentBackend.getMarkdownFile(relativePath);
-          diskDocumentRef.current = {
-            content: current.content,
-            version: current.version,
-          };
-          if (current.content !== base) setDocumentChangedOutside(true);
+          readDiskVersion(current);
         }
       }
     },
-    [],
+    [readDiskVersion],
   );
 
   const loadDocument = useCallback(
     async (nextBackend: StorageBackend, relativePath: string) => {
-      const nextDocument = await nextBackend.getMarkdownFile(relativePath);
+      const [nextDocument, interactionMode] = await Promise.all([
+        nextBackend.getMarkdownFile(relativePath),
+        nextBackend.getDocumentMode?.(relativePath).catch(() => null) ?? null,
+      ]);
+      setDocumentInteractionMode(interactionMode);
       applyDocumentPage(nextDocument);
       setActiveDocumentPath(relativePath);
       documentDirtyRef.current = false;
@@ -1826,7 +1921,7 @@ function DocumentApp() {
         version: diskDocumentRef.current?.version,
       };
 
-      commitSavedDraft(savedDocument, content, result.written);
+      commitSavedDraft(savedDocument, result);
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
     },
@@ -1969,8 +2064,7 @@ function DocumentApp() {
           title,
           version: diskDocumentRef.current?.version,
         },
-        content,
-        result.written,
+        result,
       );
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
@@ -2008,9 +2102,9 @@ function DocumentApp() {
           return;
         }
 
-        // The change is read and kept for the next save to merge onto, but
-        // not shown: the page shows it after a reload (Cmd+R), so nothing
-        // moves under what the user is reading or typing.
+        // The change is read and kept for the next save to merge onto. Only
+        // its agent replies show now: the rest waits for a reload (Cmd+R), so
+        // nothing moves under what the user is reading or typing.
         void (async () => {
           const currentBackend = backendRef.current;
           const currentPath = activeDocumentPathRef.current;
@@ -2020,16 +2114,7 @@ function DocumentApp() {
             const nextDocument =
               await currentBackend.getMarkdownFile(currentPath);
             if (disposed) return;
-            diskDocumentRef.current = {
-              content: nextDocument.content,
-              version: nextDocument.version,
-            };
-            if (
-              nextDocument.content !== documentPageRef.current?.content &&
-              nextDocument.content !== documentDraftContentRef.current
-            ) {
-              setDocumentChangedOutside(true);
-            }
+            readDiskVersion(nextDocument);
           } catch (error) {
             console.error("Failed to read changed markdown file:", error);
           }
@@ -2041,7 +2126,22 @@ function DocumentApp() {
       disposed = true;
       stopWatching();
     };
-  }, [activeDocumentPath, backend, documentDiskChangeState]);
+  }, [activeDocumentPath, backend, documentDiskChangeState, readDiskVersion]);
+
+  const handleDocumentInteractionModeChange = useCallback(
+    (mode: DocumentInteractionMode) => {
+      const currentPath = activeDocumentPathRef.current;
+      if (!currentPath) return;
+
+      setDocumentInteractionMode(mode);
+      backendRef.current
+        ?.setDocumentMode?.(currentPath, mode)
+        .catch((error) => {
+          console.error("Failed to remember the document mode:", error);
+        });
+    },
+    [],
+  );
 
   const handleDocumentEditorViewModeChange = useCallback(
     (nextMode: DocumentEditorViewMode) => {
@@ -2116,6 +2216,10 @@ function DocumentApp() {
         onDocumentLocalContentChange={handleDocumentLocalContentChange}
         documentDiskChangeState={documentDiskChangeState}
         documentChangedOutside={documentChangedOutside}
+        onSaveControllerChange={handleSaveControllerChange}
+        onRepliesViewReady={handleRepliesViewReady}
+        initialInteractionMode={documentInteractionMode}
+        onInteractionModeChange={handleDocumentInteractionModeChange}
         documentForceResetKey={documentForceResetKey}
         onReloadDocumentFromDisk={handleReloadDocumentFromDisk}
         onKeepEditingWithoutAutosave={handleKeepEditingWithoutAutosave}

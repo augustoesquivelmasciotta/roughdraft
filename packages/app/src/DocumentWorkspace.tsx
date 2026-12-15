@@ -508,6 +508,14 @@ interface DocumentWorkspaceProps {
    * keeps showing what it has; a reload shows the new version.
    */
   documentChangedOutside?: boolean;
+  /** Hands the editor's save controller up, for outside replies. */
+  onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
+  /** The rich-text rail can take outside replies (again). */
+  onRepliesViewReady?: () => void;
+  /** The mode to start in; suggesting when the document has none saved. */
+  initialInteractionMode?: DocumentInteractionMode | null;
+  /** The reviewer picked a mode. */
+  onInteractionModeChange?: (mode: DocumentInteractionMode) => void;
   documentForceResetKey: string | null;
   onReloadDocumentFromDisk: () => void | Promise<void>;
   onKeepEditingWithoutAutosave: () => void;
@@ -549,6 +557,10 @@ export function DocumentWorkspace({
   onDocumentLocalContentChange,
   documentDiskChangeState,
   documentChangedOutside = false,
+  onSaveControllerChange,
+  onRepliesViewReady,
+  initialInteractionMode = null,
+  onInteractionModeChange,
   documentForceResetKey,
   onReloadDocumentFromDisk,
   onKeepEditingWithoutAutosave,
@@ -560,7 +572,7 @@ export function DocumentWorkspace({
   backend,
 }: DocumentWorkspaceProps) {
   const [documentInteractionMode, setDocumentInteractionMode] =
-    useState<DocumentInteractionMode>("suggesting");
+    useState<DocumentInteractionMode>(initialInteractionMode ?? "suggesting");
   const [saveState, setSaveState] = useState<DocumentSaveState>("saved");
   const saveStateRef = useRef(saveState);
   saveStateRef.current = saveState;
@@ -610,6 +622,14 @@ export function DocumentWorkspace({
   const copiedFileActionTimeoutRef = useRef<number | null>(null);
   const saveControllerRef = useRef<DocumentSaveController | null>(null);
   const documentChangeTrackingReadyRef = useRef(false);
+
+  const handleSaveControllerChange = useCallback(
+    (controller: DocumentSaveController | null) => {
+      saveControllerRef.current = controller;
+      onSaveControllerChange?.(controller);
+    },
+    [onSaveControllerChange],
+  );
 
   const handleSaveStateChange = useCallback(
     (state: DocumentSaveState) => {
@@ -1600,7 +1620,9 @@ export function DocumentWorkspace({
                   <Select<DocumentInteractionMode>
                     value={documentInteractionMode}
                     onValueChange={(value) => {
-                      if (value) setDocumentInteractionMode(value);
+                      if (!value) return;
+                      setDocumentInteractionMode(value);
+                      onInteractionModeChange?.(value);
                     }}
                   >
                     <SelectTrigger
@@ -1677,9 +1699,8 @@ export function DocumentWorkspace({
               onCommentRailPresenceChange={setDocumentHasComments}
               onDirtyStateChange={handleDocumentDirtyStateChange}
               onLocalContentChange={onDocumentLocalContentChange}
-              onSaveControllerChange={(controller) => {
-                saveControllerRef.current = controller;
-              }}
+              onSaveControllerChange={handleSaveControllerChange}
+              onRepliesViewReady={onRepliesViewReady}
               saveBlocked={documentDiskChangeState !== "clean"}
               forceResetKey={documentForceResetKey}
               lastHandoffAt={lastHandoffAt}

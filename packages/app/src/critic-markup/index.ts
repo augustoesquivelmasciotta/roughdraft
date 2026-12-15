@@ -1320,15 +1320,15 @@ export function criticMarkdownHasReviewRail(
   return parsed.state.comments.size > 0 || parsed.state.changes.size > 0;
 }
 
-/** Ids of every comment in the document, inline and in the endmatter. */
-export function getCriticMarkdownCommentIds(
+/** Every comment in the document, inline and in the endmatter, by id. */
+export function getCriticMarkdownComments(
   markdown: string,
   options?: MarkdownOptions,
-): Set<string> {
+): Map<string, CriticComment> {
   const parsed = parseCriticDocument(markdown, options);
   parsed.parser.parse(parsed.protectedBody);
   addEndmatterComments(parsed.state);
-  return new Set(parsed.state.comments.keys());
+  return parsed.state.comments;
 }
 
 export function criticMarkdownToRenderedHtml(
