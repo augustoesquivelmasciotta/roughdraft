@@ -510,6 +510,8 @@ interface DocumentWorkspaceProps {
   documentChangedOutside?: boolean;
   /** Hands the editor's save controller up, for outside replies. */
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
+  /** The rich-text rail can take outside replies (again). */
+  onRepliesViewReady?: () => void;
   /** The mode to start in; suggesting when the document has none saved. */
   initialInteractionMode?: DocumentInteractionMode | null;
   /** The reviewer picked a mode. */
@@ -556,6 +558,7 @@ export function DocumentWorkspace({
   documentDiskChangeState,
   documentChangedOutside = false,
   onSaveControllerChange,
+  onRepliesViewReady,
   initialInteractionMode = null,
   onInteractionModeChange,
   documentForceResetKey,
@@ -1697,6 +1700,7 @@ export function DocumentWorkspace({
               onDirtyStateChange={handleDocumentDirtyStateChange}
               onLocalContentChange={onDocumentLocalContentChange}
               onSaveControllerChange={handleSaveControllerChange}
+              onRepliesViewReady={onRepliesViewReady}
               saveBlocked={documentDiskChangeState !== "clean"}
               forceResetKey={documentForceResetKey}
               lastHandoffAt={lastHandoffAt}

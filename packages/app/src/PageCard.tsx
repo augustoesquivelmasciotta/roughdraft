@@ -13,20 +13,21 @@ import {
   useRef,
   useState,
 } from "react";
-
+import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
+import { getNavigatorPlatform } from "./comment-shortcuts";
 import {
+  applyPendingReviewDecisionsToCriticMarkdown,
   type CriticChangeAttrs,
+  type CriticChangeDecision,
   type CriticComment,
   type CriticDocumentSource,
-  applyPendingReviewDecisionsToCriticMarkdown,
   createCriticChange,
   createCriticComment,
   createDeletedCommentRecord,
   criticMarkdownHasReviewRail,
-  disposableAnchorCommentIds,
   criticMarkdownToEditorState,
   type DeletedCommentRecord,
-  type CriticChangeDecision,
+  disposableAnchorCommentIds,
   editorStateToCriticMarkdown,
   getApprovedThreadRootIds,
   getCommentDescendantIds,
@@ -38,6 +39,7 @@ import {
   type CriticChangeRailItem,
   DocumentReviewRail,
 } from "./DocumentReviewRail";
+import { DocumentReviewSheet } from "./DocumentReviewSheet";
 import {
   buildCommentThreadRailItems,
   type CommentGroupAnchor,
@@ -45,7 +47,6 @@ import {
   getRootThreadIdForCommentId,
   parseCommentIds,
 } from "./document-comments";
-import { DocumentReviewSheet } from "./DocumentReviewSheet";
 import { EditorContextMenu } from "./EditorContextMenu";
 import {
   commentHighlightPluginKey,
@@ -54,16 +55,18 @@ import {
   SUGGESTED_PARAGRAPH_SENTINEL,
 } from "./editor-extensions";
 import { revealFoldedContent } from "./editor-folding";
+import { shouldEscapeCloseReviewPanel } from "./escape-close";
 import { cn } from "./lib/utils";
-import { MarkdownCodeEditor } from "./MarkdownCodeEditor";
-import { buildLocationForLinkedMarkdownDocument } from "./app-navigation";
 import {
   findOutsideReplies,
   graftReplies,
   type LiveReply,
   type OutsideReplies,
+  repliesStillIn,
 } from "./live-replies";
+import { MarkdownCodeEditor } from "./MarkdownCodeEditor";
 import { toHtml } from "./markdown";
+import { ReviewNavigator } from "./ReviewNavigator";
 import {
   buildReviewNavigationTargets,
   findAdjacentNavigationTarget,
@@ -72,9 +75,6 @@ import {
   type ReviewNavigationFilter,
   type ReviewNavigationItem,
 } from "./review-navigation";
-import { shouldEscapeCloseReviewPanel } from "./escape-close";
-import { ReviewNavigator } from "./ReviewNavigator";
-import { getNavigatorPlatform } from "./comment-shortcuts";
 import type { DocumentInteractionMode, Page, StorageBackend } from "./storage";
 import { useMediaQuery } from "./use-media-query";
 import { useCommentAnchorLayout } from "./useCommentAnchorLayout";
@@ -124,6 +124,7 @@ function hasPendingReviewDecisions(decisions: PendingReviewDecisions) {
 }
 
 type EditorViewMode = "rich-text" | "code";
+
 export type { DocumentInteractionMode };
 
 interface PageCardProps {
@@ -142,6 +143,8 @@ interface PageCardProps {
   onDirtyStateChange?: (isDirty: boolean) => void;
   onLocalContentChange?: (markdown: string) => void;
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
+  /** The rich-text rail can take outside replies (again). */
+  onRepliesViewReady?: () => void;
   saveBlocked?: boolean;
   forceResetKey?: string | null;
   /** When the reviewer last clicked "I'm done" on this document. */
@@ -166,6 +169,8 @@ interface PageCardEditorSurfaceProps {
   onDirtyStateChange?: (isDirty: boolean) => void;
   onLocalContentChange?: (markdown: string) => void;
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
+  /** The rich-text rail can take outside replies (again). */
+  onRepliesViewReady?: () => void;
   saveBlocked?: boolean;
   forceResetKey?: string | null;
   lastHandoffAt?: string | null;
@@ -481,6 +486,7 @@ function addCommentIdsToAnchor(
   editor: Editor | null,
   anchorCommentId: string,
   commentIdsToAdd: string[],
+  { addToHistory = true }: { addToHistory?: boolean } = {},
 ): string[] | null {
   if (!editor) return null;
 
@@ -520,6 +526,7 @@ function addCommentIdsToAnchor(
 
   if (!found) return null;
 
+  if (!addToHistory) tr.setMeta("addToHistory", false);
   editor.view.dispatch(tr);
   return nextCommentIds;
 }
@@ -744,6 +751,7 @@ function addCommentIdsToCriticChange(
   editor: Editor | null,
   changeId: string,
   commentIdsToAdd: string[],
+  { addToHistory = true }: { addToHistory?: boolean } = {},
 ) {
   if (!editor) return false;
 
@@ -787,6 +795,7 @@ function addCommentIdsToCriticChange(
 
   if (!found) return false;
 
+  if (!addToHistory) tr.setMeta("addToHistory", false);
   editor.view.dispatch(tr);
   return true;
 }
@@ -1602,9 +1611,22 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
               reply.parentId,
               nextComments,
             );
+            const unrecorded = { addToHistory: false };
             const attached = anchorId
-              ? Boolean(addCommentIdsToAnchor(editor, anchorId, [reply.id]))
-              : addCommentIdsToCriticChange(editor, reply.parentId, [reply.id]);
+              ? Boolean(
+                  addCommentIdsToAnchor(
+                    editor,
+                    anchorId,
+                    [reply.id],
+                    unrecorded,
+                  ),
+                )
+              : addCommentIdsToCriticChange(
+                  editor,
+                  reply.parentId,
+                  [reply.id],
+                  unrecorded,
+                );
             suppressNextMarkdownUpdateRef.current = false;
             if (
               !attached &&
@@ -2812,6 +2834,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
   onDirtyStateChange,
   onLocalContentChange,
   onSaveControllerChange,
+  onRepliesViewReady,
   saveBlocked = false,
   forceResetKey = null,
   lastHandoffAt = null,
@@ -2823,9 +2846,13 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
   // page compares or saves has to carry them.
   const liveRepliesRef = useRef<LiveReply[]>([]);
   const repliesViewRef = useRef<RepliesView | null>(null);
-  const handleRepliesViewChange = useCallback((view: RepliesView | null) => {
-    repliesViewRef.current = view;
-  }, []);
+  const handleRepliesViewChange = useCallback(
+    (view: RepliesView | null) => {
+      repliesViewRef.current = view;
+      if (view) onRepliesViewReady?.();
+    },
+    [onRepliesViewReady],
+  );
   const pendingMarkdownRef = useRef(page.content);
   const recentMarkdownRef = useRef<Set<string>>(new Set());
   const previousEditorViewModeRef = useRef<EditorViewMode>(editorViewMode);
@@ -2894,10 +2921,15 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
 
       rememberRecentMarkdown(nextMarkdown);
       onSaveStateChange("saving");
+      const repliesBefore = new Set(liveRepliesRef.current);
 
       try {
         await onSave(page.id, nextMarkdown);
-        const accepted = graftReplies(nextMarkdown, liveRepliesRef.current);
+        // Only replies that showed up while this save ran are missing.
+        const accepted = graftReplies(
+          nextMarkdown,
+          liveRepliesRef.current.filter((reply) => !repliesBefore.has(reply)),
+        );
         lastAcceptedMarkdownRef.current = accepted;
         const isCurrent =
           pendingMarkdownRef.current === nextMarkdown ||
@@ -2978,6 +3010,11 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
 
   const handleMarkdownChange = useCallback(
     (nextMarkdown: string) => {
+      // A reply the reviewer removed must not be added back.
+      liveRepliesRef.current = repliesStillIn(
+        nextMarkdown,
+        liveRepliesRef.current,
+      );
       pendingMarkdownRef.current = nextMarkdown;
       setMarkdown(nextMarkdown);
       onLocalContentChange?.(nextMarkdown);
@@ -3022,36 +3059,41 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
     if (nextMarkdown !== currentMarkdown) handleMarkdownChange(nextMarkdown);
   }, [handleMarkdownChange]);
 
-  const applyOutsideReplies = useCallback((disk: string): OutsideReplies => {
-    const view = repliesViewRef.current;
-    const found = findOutsideReplies({
-      disk,
-      known: [lastAcceptedMarkdownRef.current, pendingMarkdownRef.current],
-      takenIds: view?.getCommentIds() ?? [],
-    });
-    // The code view shows the file's text, which waits for a reload.
-    if (!view || found.replies.length === 0) {
-      return { disk: found.disk, replies: [] };
-    }
+  const applyOutsideReplies = useCallback(
+    (disk: string): OutsideReplies => {
+      const view = repliesViewRef.current;
+      const found = findOutsideReplies({
+        disk,
+        known: [lastAcceptedMarkdownRef.current, pendingMarkdownRef.current],
+        takenIds: view?.getCommentIds() ?? [],
+      });
+      // The code view shows the file's text, which waits for a reload.
+      if (!view || found.replies.length === 0) {
+        return { disk: found.disk, replies: [] };
+      }
 
-    const replies = view.show(
-      found.replies,
-      graftReplies(pendingMarkdownRef.current, found.replies),
-    );
-    if (replies.length > 0) {
-      liveRepliesRef.current = [...liveRepliesRef.current, ...replies];
-      pendingMarkdownRef.current = graftReplies(
-        pendingMarkdownRef.current,
-        replies,
+      const replies = view.show(
+        found.replies,
+        graftReplies(pendingMarkdownRef.current, found.replies),
       );
-      lastAcceptedMarkdownRef.current = graftReplies(
-        lastAcceptedMarkdownRef.current,
-        replies,
-      );
-      setMarkdown((current) => graftReplies(current, replies));
-    }
-    return { disk: found.disk, replies };
-  }, []);
+      if (replies.length > 0) {
+        liveRepliesRef.current = [...liveRepliesRef.current, ...replies];
+        pendingMarkdownRef.current = graftReplies(
+          pendingMarkdownRef.current,
+          replies,
+        );
+        lastAcceptedMarkdownRef.current = graftReplies(
+          lastAcceptedMarkdownRef.current,
+          replies,
+        );
+        setMarkdown((current) => graftReplies(current, replies));
+        // A save waiting to run was taken without them.
+        if (saveTimer.current) scheduleSave(pendingMarkdownRef.current);
+      }
+      return { disk: found.disk, replies };
+    },
+    [scheduleSave],
+  );
 
   useEffect(() => {
     onSaveControllerChange?.({
@@ -3221,6 +3263,7 @@ export function PageCard({
   onDirtyStateChange,
   onLocalContentChange,
   onSaveControllerChange,
+  onRepliesViewReady,
   saveBlocked,
   forceResetKey,
   lastHandoffAt,
@@ -3250,6 +3293,7 @@ export function PageCard({
         onDirtyStateChange={onDirtyStateChange}
         onLocalContentChange={onLocalContentChange}
         onSaveControllerChange={onSaveControllerChange}
+        onRepliesViewReady={onRepliesViewReady}
         saveBlocked={saveBlocked}
         forceResetKey={forceResetKey}
         lastHandoffAt={lastHandoffAt}

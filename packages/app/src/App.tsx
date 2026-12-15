@@ -1500,6 +1500,18 @@ export function App() {
   return <DocumentApp />;
 }
 
+interface SavedDraft {
+  saved: Page | undefined;
+  /** What went to disk: the draft merged onto the file. */
+  written: string;
+  /** The draft, with any reply that showed up while it was being saved. */
+  draft: string;
+  /** The file holds outside changes the draft does not. */
+  keptOutside: boolean;
+  /** The file was read again, newer than this write, while it was in flight. */
+  overtaken: boolean;
+}
+
 function DocumentApp() {
   const initialRequestedPathState = getRequestedPathState();
   const [requestedPathState] = useState(initialRequestedPathState);
@@ -1548,7 +1560,11 @@ function DocumentApp() {
     null,
   );
   const [documentChangedOutside, setDocumentChangedOutside] = useState(false);
-  const liveRepliesRef = useRef<LiveReply[]>([]);
+  // What the next merge starts from: the page's text, plus the agent replies
+  // shown since.
+  const mergeBaseRef = useRef<string | null>(null);
+  // The agent replies shown since the load, in the order they showed up.
+  const shownRepliesRef = useRef<LiveReply[]>([]);
   const saveControllerRef = useRef<DocumentSaveController | null>(null);
   const handleSaveControllerChange = useCallback(
     (controller: DocumentSaveController | null) => {
@@ -1573,7 +1589,8 @@ function DocumentApp() {
       content: nextDocument.content,
       version: nextDocument.version,
     };
-    liveRepliesRef.current = [];
+    mergeBaseRef.current = nextDocument.content;
+    shownRepliesRef.current = [];
   }, []);
 
   // Takes in a version of the file written outside the page. Its agent
@@ -1586,35 +1603,56 @@ function DocumentApp() {
       ) ?? { disk: disk.content, replies: [] };
       diskDocumentRef.current = { content: taken.disk, version: disk.version };
 
-      liveRepliesRef.current = [...liveRepliesRef.current, ...taken.replies];
-
-      const shows = (text: string | null | undefined) =>
-        typeof text === "string" &&
-        graftReplies(text, liveRepliesRef.current) === taken.disk;
-      if (
-        !shows(documentPageRef.current?.content) &&
-        !shows(documentDraftContentRef.current)
-      ) {
-        setDocumentChangedOutside(true);
+      if (taken.replies.length > 0) {
+        shownRepliesRef.current = [
+          ...shownRepliesRef.current,
+          ...taken.replies,
+        ];
+        if (mergeBaseRef.current !== null) {
+          mergeBaseRef.current = graftReplies(
+            mergeBaseRef.current,
+            taken.replies,
+          );
+        }
+        if (documentDraftContentRef.current !== null) {
+          documentDraftContentRef.current = graftReplies(
+            documentDraftContentRef.current,
+            taken.replies,
+          );
+        }
       }
+
+      setDocumentChangedOutside(
+        taken.disk !== mergeBaseRef.current &&
+          taken.disk !== documentDraftContentRef.current,
+      );
     },
     [],
   );
+
+  // Replies written while the code view was up show once the rail is back.
+  const handleRepliesViewReady = useCallback(() => {
+    const disk = diskDocumentRef.current;
+    if (disk && disk.content !== mergeBaseRef.current) readDiskVersion(disk);
+  }, [readDiskVersion]);
 
   // A save wrote `written` (the draft merged onto disk) for the draft
   // `draft`. The editor keeps showing the draft; disk moves on.
-  const commitSavedDraft = useCallback(
-    (saved: Page, draft: string, written: string) => {
-      const content = graftReplies(draft, liveRepliesRef.current);
-      const editorDocument = { ...saved, content };
-      setDocumentPage(editorDocument);
-      documentPageRef.current = editorDocument;
-      documentDraftContentRef.current = content;
-      diskDocumentRef.current = { content: written, version: saved.version };
-      if (written !== draft) setDocumentChangedOutside(true);
-    },
-    [],
-  );
+  const commitSavedDraft = useCallback((saved: Page, result: SavedDraft) => {
+    const editorDocument = { ...saved, content: result.draft };
+    setDocumentPage(editorDocument);
+    documentPageRef.current = editorDocument;
+    documentDraftContentRef.current = result.draft;
+    mergeBaseRef.current = result.draft;
+    // A read made while the write was in flight can be newer than it.
+    if (!result.overtaken) {
+      diskDocumentRef.current = {
+        content: result.written,
+        version: saved.version,
+      };
+    }
+    if (result.keptOutside) setDocumentChangedOutside(true);
+  }, []);
 
   // Writes the draft without losing what changed on disk since the page
   // loaded: the draft is merged onto the disk version first. A write that
@@ -1625,18 +1663,15 @@ function DocumentApp() {
       currentBackend: StorageBackend,
       relativePath: string,
       draft: string,
-    ): Promise<{
-      saved: Page | undefined;
-      written: string;
-      draft: string;
-    }> => {
+    ): Promise<SavedDraft> => {
+      // Replies that show up while this runs are missing from `draft`.
+      const shownBefore = shownRepliesRef.current.length;
+      const withNewReplies = () =>
+        graftReplies(draft, shownRepliesRef.current.slice(shownBefore));
+
       for (let attempt = 0; ; attempt += 1) {
-        // A draft taken before a reply showed up does not have it yet.
-        const ours = graftReplies(draft, liveRepliesRef.current);
-        const base = graftReplies(
-          documentPageRef.current?.content ?? draft,
-          liveRepliesRef.current,
-        );
+        const ours = withNewReplies();
+        const base = mergeBaseRef.current ?? draft;
         const disk = diskDocumentRef.current;
         let written = ours;
         if (disk && disk.content !== base) {
@@ -1658,7 +1693,14 @@ function DocumentApp() {
             written,
             disk?.version ?? documentPageRef.current?.version,
           );
-          return { saved, written, draft: ours };
+          const newest = diskDocumentRef.current;
+          return {
+            saved,
+            written,
+            draft: withNewReplies(),
+            keptOutside: written !== ours,
+            overtaken: newest !== disk && newest?.version !== saved?.version,
+          };
         } catch (error) {
           if (!(error instanceof MarkdownFileConflictError) || attempt >= 2) {
             throw error;
@@ -1879,7 +1921,7 @@ function DocumentApp() {
         version: diskDocumentRef.current?.version,
       };
 
-      commitSavedDraft(savedDocument, result.draft, result.written);
+      commitSavedDraft(savedDocument, result);
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
     },
@@ -1948,10 +1990,7 @@ function DocumentApp() {
     const currentDocument = documentPageRef.current;
     if (!currentBackend || !currentPath || !currentDocument) return;
 
-    const content = graftReplies(
-      documentDraftContentRef.current ?? currentDocument.content,
-      liveRepliesRef.current,
-    );
+    const content = documentDraftContentRef.current ?? currentDocument.content;
     const firstLine = content.split("\n")[0] || "";
     const fallbackTitle =
       currentDocument.id.split("/").at(-1) || currentDocument.id;
@@ -2025,8 +2064,7 @@ function DocumentApp() {
           title,
           version: diskDocumentRef.current?.version,
         },
-        result.draft,
-        result.written,
+        result,
       );
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
@@ -2179,6 +2217,7 @@ function DocumentApp() {
         documentDiskChangeState={documentDiskChangeState}
         documentChangedOutside={documentChangedOutside}
         onSaveControllerChange={handleSaveControllerChange}
+        onRepliesViewReady={handleRepliesViewReady}
         initialInteractionMode={documentInteractionMode}
         onInteractionModeChange={handleDocumentInteractionModeChange}
         documentForceResetKey={documentForceResetKey}

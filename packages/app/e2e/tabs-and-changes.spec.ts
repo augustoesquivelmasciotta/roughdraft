@@ -3,11 +3,13 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { replyToComment } from "../../server/src/review-comments";
 import {
+  codeEditor,
   createMarkdownProject,
   installCloseWindowRecorder,
   openMarkdownFile,
   readProjectFile,
   removeMarkdownProject,
+  rewriteInCodeEditor,
   richTextEditor,
   selectRichText,
   writeProjectFile,
@@ -373,6 +375,108 @@ test.describe("tab window, change highlighting and live comments", () => {
     await expect(page.getByTestId("document-review-rail")).toContainText(
       "Fixed it.",
     );
+  });
+
+  const commentedDoc = [
+    "# Thread",
+    "",
+    "Intro paragraph.{>>Is this right?<<}{#c1}",
+    "",
+    "Last paragraph.",
+    "",
+    "---",
+    "comments:",
+    "  c1:",
+    "    by: user",
+    '    at: "2026-11-30T10:00:00.000Z"',
+    "",
+  ].join("\n");
+
+  test("does not bring back a reply the reviewer deleted in code view", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(projectDir, "drop.md", commentedDoc);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    await expect(rail).toContainText("Yes, it is.");
+
+    await page.getByLabel("Switch to code view").click();
+    await expect(codeEditor(page)).toContainText("Yes, it is.");
+    await rewriteInCodeEditor(page, commentedDoc);
+
+    await expect
+      .poll(() => readProjectFile(projectDir, "drop.md"))
+      .toBe(commentedDoc);
+    await expect(codeEditor(page)).not.toContainText("Yes, it is.");
+  });
+
+  test("shows a reply written during code view once rich text is back", async ({
+    page,
+  }) => {
+    const filePath = writeProjectFile(projectDir, "later.md", commentedDoc);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    await page.getByLabel("Switch to code view").click();
+    await expect(codeEditor(page)).toContainText("Intro paragraph.");
+
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    const notice = page.getByTestId("document-changed-outside-notice");
+    await expect(notice).toBeVisible();
+
+    await page.getByLabel("Switch to rich text view").click();
+    await expect(rail).toContainText("Yes, it is.");
+    await expect(notice).toHaveCount(0);
+    // It stays once the editor has settled, and the file keeps it once.
+    await richTextEditor(page).focus();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" More.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "later.md"))
+      .toContain("More.");
+    await expect(rail).toContainText("Yes, it is.");
+    expect(
+      readProjectFile(projectDir, "later.md").match(/Yes, it is\./g),
+    ).toHaveLength(1);
+  });
+
+  test("keeps a shown reply through undo on an inline-attribute document", async ({
+    page,
+  }) => {
+    const inline = [
+      "# Inline",
+      "",
+      'Intro paragraph.{>>Is this right?<<}{id="c1" by="user" at="2026-11-30T10:00:00.000Z"}',
+      "",
+      "Last paragraph.",
+      "",
+    ].join("\n");
+    const filePath = writeProjectFile(projectDir, "inline.md", inline);
+    await openMarkdownFile(page, filePath);
+    const rail = page.getByTestId("document-review-rail");
+    await expect(rail).toContainText("Is this right?");
+    await richTextEditor(page).getByText("Last paragraph.").click();
+    await page.keyboard.press("End");
+    await page.keyboard.type(" Typed.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "inline.md"))
+      .toContain("Typed.");
+
+    replyToComment(filePath, { parentId: "c1", message: "Yes, it is." });
+    await expect(rail).toContainText("Yes, it is.");
+
+    // Undo takes back the typing, never the reply.
+    await page.keyboard.press(
+      process.platform === "darwin" ? "Meta+Z" : "Control+Z",
+    );
+    await expect(richTextEditor(page)).not.toContainText("Typed.");
+    await expect
+      .poll(() => readProjectFile(projectDir, "inline.md"))
+      .not.toContain("Typed.");
+    expect(readProjectFile(projectDir, "inline.md")).toContain("Yes, it is.");
+    await expect(rail).toContainText("Yes, it is.");
   });
 
   test("keeps the editing mode across a reload @smoke", async ({ page }) => {

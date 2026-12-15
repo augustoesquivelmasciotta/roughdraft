@@ -40,6 +40,22 @@ describe("findOutsideReplies", () => {
     expect(found.replies.map((item) => item.id)).toEqual(["c2", "c3"]);
   });
 
+  it("orders two replies of one thread as they were written", () => {
+    const inline = `Text.{>>Why?<<}{id="c1" by="user" at="2026-11-30T10:00:00.000Z"}\n`;
+    const answer = (markdown: string, id: string, minute: number) =>
+      appendRoughdraftReply(markdown, {
+        id,
+        parentId: "c1",
+        message: `Answer ${id}`,
+        at: `2026-11-30T10:0${minute}:00.000Z`,
+      });
+    const disk = answer(answer(inline, "c2", 1), "c3", 2);
+
+    const found = find(disk, [inline]);
+
+    expect(graftReplies(inline, found.replies)).toBe(disk);
+  });
+
   it("returns nothing the page already has", () => {
     const disk = reply(base, "c2");
 

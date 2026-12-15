@@ -95,7 +95,13 @@ export function findOutsideReplies({
     (candidate, item) =>
       candidate.id === item.id && candidate.createdAt === item.createdAt,
   );
-  const newItems = diskItems.filter((item) => !pageIds.has(item.id));
+  // Oldest first, the order they were written in: a reply to a new reply
+  // follows it, and grafting them gives the file's own order.
+  const newItems = diskItems
+    .filter((item) => !pageIds.has(item.id))
+    .sort((left, right) =>
+      (left.createdAt ?? "").localeCompare(right.createdAt ?? ""),
+    );
 
   const assigned = new Set(pageIds.values());
   for (const item of newItems) {
@@ -135,6 +141,18 @@ export function findOutsideReplies({
   }
 
   return { disk: renameReviewIds(disk, renames), replies };
+}
+
+/** The replies the text still holds: the reviewer may have deleted some. */
+export function repliesStillIn(
+  markdown: string,
+  replies: readonly LiveReply[],
+): LiveReply[] {
+  if (replies.length === 0) return [];
+  const ids = new Set(
+    extractRoughdraftReviewIndex(markdown).items.map((item) => item.id),
+  );
+  return replies.filter((reply) => ids.has(reply.id));
 }
 
 function deletedComments(markdown: string): DeletedCommentRecord[] {
