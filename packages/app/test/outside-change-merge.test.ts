@@ -140,3 +140,131 @@ describe("mergeOutsideChange", () => {
     });
   });
 });
+
+// Paragraphs and list items are single long lines, so both sides often touch
+// the same line in different places.
+describe("mergeOutsideChange within one line", () => {
+  const commentEndmatter = `
+---
+comments:
+  c1:
+    by: user
+    at: "2026-11-30T10:00:00.000Z"
+`;
+
+  it("merges a flipped box with a rewording of the same task line", () => {
+    const line = "- [ ] Send the invite to the team on Monday\n";
+
+    const result = mergeOutsideChange(
+      line,
+      line.replace("[ ]", "[x]"),
+      line.replace("to the team", "to all volunteers"),
+    );
+
+    expect(result).toEqual({
+      status: "merged",
+      markdown: "- [x] Send the invite to all volunteers on Monday\n",
+    });
+  });
+
+  it("merges a new comment anchor with a rewording of another sentence", () => {
+    const line =
+      "The launch is planned for March. The budget needs a sign-off.\n";
+    const anchor = "{==planned for March==}{>>Which week?<<}{#c1}";
+
+    const result = mergeOutsideChange(
+      line,
+      line.replace("planned for March", anchor) + commentEndmatter,
+      line.replace("needs a sign-off", "was approved"),
+    );
+
+    expect(result).toEqual({
+      status: "merged",
+      markdown: `The launch is ${anchor}. The budget was approved.\n${commentEndmatter}`,
+    });
+  });
+
+  it("reports a conflict when both rewrite the same sentence around shared words", () => {
+    expect(
+      mergeOutsideChange(
+        "the cat sat on the mat\n",
+        "a dog sat on the mat\n",
+        "the cat lay on a rug\n",
+      ),
+    ).toEqual({ status: "conflict" });
+  });
+
+  it.each([
+    { prefer: "ours", verb: "slept" },
+    { prefer: "theirs", verb: "lay" },
+  ] as const)("with prefer $prefer, settles only the disputed words and keeps the rest of both sides", ({
+    prefer,
+    verb,
+  }) => {
+    const doc = (sentence: string, first: string, second: string) =>
+      `${sentence}\n\n${first}\n${second}\n`;
+
+    const result = mergeOutsideChange(
+      doc(
+        "The cat sat on the mat. It was warm outside.",
+        "- [ ] First card",
+        "- [ ] Second card",
+      ),
+      doc(
+        "The cat slept on the mat. It was warm outside.",
+        "- [x] First card",
+        "- [ ] Second card",
+      ),
+      doc(
+        "The cat lay on the mat. It was cold outside.",
+        "- [ ] First card",
+        "- [ ] Second card, revised",
+      ),
+      { prefer },
+    );
+
+    expect(result).toEqual({
+      status: "merged",
+      markdown: doc(
+        `The cat ${verb} on the mat. It was cold outside.`,
+        "- [x] First card",
+        "- [ ] Second card, revised",
+      ),
+    });
+  });
+
+  it("with prefer theirs, keeps a comment added inside a rewritten span", () => {
+    const line = "The launch is planned for March.\n";
+    const ours =
+      line.replace("planned", "{==planned==}{>>Sure about this?<<}{#c1}") +
+      commentEndmatter;
+
+    const result = mergeOutsideChange(
+      line,
+      ours,
+      "The launch got pushed to April.\n",
+      { prefer: "theirs" },
+    );
+
+    expect(result.status).toBe("merged");
+    if (result.status !== "merged") return;
+    expect(result.markdown).toContain("April");
+    expect(result.markdown).toContain("{>>Sure about this?<<}{#c1}");
+    expect([...getCriticMarkdownComments(result.markdown).keys()]).toEqual([
+      "c1",
+    ]);
+  });
+
+  it("takes a rewritten phrase whole, never half of it", () => {
+    const base = "The review is on Friday. Bring the printed notes.\n";
+    const ours = base.replace("Friday", "Monday");
+    const theirs = base
+      .replace("Friday", "Tuesday")
+      .replace("the printed notes", "a charged laptop");
+
+    expect(mergeOutsideChange(base, ours, theirs, { prefer: "ours" })).toEqual({
+      status: "merged",
+      markdown: "The review is on Monday. Bring a charged laptop.\n",
+    });
+  });
+});

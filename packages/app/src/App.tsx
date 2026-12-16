@@ -1965,26 +1965,103 @@ function DocumentApp() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [documentDiskChangeState]);
 
+  // Shows what is on disk in place of what the editor holds.
+  const replaceWithDocument = useCallback(
+    (nextDocument: Page, resetKey: string) => {
+      applyDocumentPage(nextDocument);
+      documentDirtyRef.current = false;
+      handleDocumentSaveStateChange("saved");
+      setDocumentDiskChangeState("clean");
+      setDocumentChangedOutside(false);
+      setDocumentForceResetKey(resetKey);
+    },
+    [applyDocumentPage, handleDocumentSaveStateChange],
+  );
+
+  // Settles a save conflict. `prefer` picks whose words win where both sides
+  // changed the same ones; every other change stays, the file's and the
+  // draft's. The result is written, and the page shows it.
+  const resolveDiskConflict = useCallback(
+    async (prefer: "ours" | "theirs") => {
+      const currentBackend = backendRef.current;
+      const currentPath = activeDocumentPathRef.current;
+      const currentDocument = documentPageRef.current;
+      if (!currentBackend || !currentPath || !currentDocument) return;
+
+      const draft = documentDraftContentRef.current ?? currentDocument.content;
+      const base = mergeBaseRef.current ?? currentDocument.content;
+
+      for (let attempt = 0; ; attempt += 1) {
+        const disk = await currentBackend.getMarkdownFile(currentPath);
+        const merged = mergeOutsideChange(base, draft, disk.content, {
+          prefer,
+        });
+        if (merged.status === "conflict") return;
+
+        let saved: Page = disk;
+        if (merged.markdown !== disk.content) {
+          try {
+            saved = (await currentBackend.saveMarkdownFile(
+              currentPath,
+              merged.markdown,
+              disk.version,
+            )) ?? { ...disk, content: merged.markdown };
+          } catch (error) {
+            // Written again meanwhile: merge onto that version.
+            if (error instanceof MarkdownFileConflictError && attempt < 2) {
+              continue;
+            }
+            throw error;
+          }
+        }
+
+        replaceWithDocument(
+          saved,
+          `${currentPath}:${saved.version ?? Date.now()}:${prefer}`,
+        );
+        return;
+      }
+    },
+    [replaceWithDocument],
+  );
+
   const handleReloadDocumentFromDisk = useCallback(async () => {
     const currentBackend = backendRef.current;
     const currentPath = activeDocumentPathRef.current;
     if (!currentBackend || !currentPath) return;
 
+    // A conflict leaves edits that were never saved: reloading keeps them.
+    if (
+      documentDiskChangeState === "conflict" ||
+      documentDiskChangeState === "paused"
+    ) {
+      await resolveDiskConflict("theirs");
+      return;
+    }
+
     const nextDocument = await currentBackend.getMarkdownFile(currentPath);
-    applyDocumentPage(nextDocument);
-    documentDirtyRef.current = false;
-    setDocumentDiskChangeState("clean");
-    setDocumentChangedOutside(false);
-    setDocumentForceResetKey(
+    replaceWithDocument(
+      nextDocument,
       `${currentPath}:${nextDocument.version ?? Date.now()}`,
     );
-  }, [applyDocumentPage]);
+  }, [documentDiskChangeState, replaceWithDocument, resolveDiskConflict]);
 
   const handleKeepEditingWithoutAutosave = useCallback(() => {
     setDocumentDiskChangeState("paused");
   }, []);
 
   const handleOverwriteDocumentOnDisk = useCallback(async () => {
+    // Never the whole draft over a file that changed: its other changes are
+    // ones this page has not shown.
+    if (
+      documentDiskChangeState === "conflict" ||
+      documentDiskChangeState === "paused"
+    ) {
+      await resolveDiskConflict("ours");
+      return;
+    }
+
+    // The file is gone: the draft is all there is to write.
     const currentBackend = backendRef.current;
     const currentPath = activeDocumentPathRef.current;
     const currentDocument = documentPageRef.current;
@@ -2004,15 +2081,11 @@ function DocumentApp() {
       title,
     };
 
-    applyDocumentPage(savedDocument);
-    documentDirtyRef.current = false;
-    handleDocumentSaveStateChange("saved");
-    setDocumentDiskChangeState("clean");
-    setDocumentChangedOutside(false);
-    setDocumentForceResetKey(
+    replaceWithDocument(
+      savedDocument,
       `${currentPath}:${savedDocument.version ?? Date.now()}:overwrite`,
     );
-  }, [applyDocumentPage, handleDocumentSaveStateChange]);
+  }, [documentDiskChangeState, replaceWithDocument, resolveDiskConflict]);
 
   const handleDiscardReviewChanges = useCallback(async () => {
     const currentBackend = backendRef.current;

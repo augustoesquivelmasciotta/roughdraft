@@ -13,14 +13,45 @@
  * - `ours`: the draft.
  * - `theirs`: what is on disk now.
  *
- * Line based. Changes to different lines merge; two insertions at the same
- * place keep both (disk's first); anything else touching the same lines is a
- * conflict, and the caller keeps the draft unsaved instead of guessing.
+ * Line based first. Changes to different lines merge; two insertions at the
+ * same place keep both (disk's first). A Markdown paragraph or list item is one
+ * long line, so lines both sides changed are merged again word by word: a
+ * ticked box, a comment or a sentence does not collide with a rewrite
+ * elsewhere in the line. Only changes to the same words are a conflict, and the
+ * caller keeps the draft unsaved instead of guessing.
+ *
+ * With `prefer`, the user has chosen whose words win where both changed the
+ * same ones. Everything else from both sides is kept, comments included, so
+ * resolving a conflict never discards the rest of the other side's work.
  */
+import {
+  appendRoughdraftDocumentComment,
+  appendRoughdraftReply,
+  extractRoughdraftReviewIndex,
+} from "../../rfm/src/index";
 
 export type OutsideChangeMergeResult =
   | { status: "merged"; markdown: string }
   | { status: "conflict" };
+
+export interface OutsideChangeMergeOptions {
+  /** Whose words win where both sides changed the same ones. */
+  prefer?: Hunk["side"];
+}
+
+/**
+ * Within a line, two rewrites closer than this many unchanged words are one
+ * conflict: merging them would interleave two versions of a sentence.
+ */
+const MIN_WORDS_BETWEEN_REWRITES = 2;
+const WORD_TOKEN = /^[\p{L}\p{N}_]+$/u;
+// A comment with its attributes and each CriticMarkup delimiter are one token,
+// so a merge never splits them.
+const TOKEN_PATTERN =
+  /\{>>[\s\S]*?<<\}(?:\{[^{}\n]*\})?|\{==|==\}|\{\+\+|\+\+\}|\{--|--\}|\{~~|~~\}|~>|[\p{L}\p{N}_]+|[^\p{L}\p{N}_]/gu;
+const TASK_MARKER_PATTERN = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/;
+const PART_BOUNDARY_PATTERN = /[.!?]\s|\||\n/;
+const CRITIC_DELIMITER_PATTERN = /\{(==|\+\+|--|~~|>>)|(==|\+\+|--|~~|<<)\}/g;
 
 interface Hunk {
   /** Base range replaced, [baseStart, baseEnd). Empty for a pure insertion. */
@@ -238,21 +269,30 @@ function sameLines(left: string[], right: string[]) {
   );
 }
 
-export function mergeOutsideChange(
-  base: string,
-  ours: string,
-  theirs: string,
-): OutsideChangeMergeResult {
-  if (theirs === base || ours === theirs) {
-    return { status: "merged", markdown: ours };
-  }
-  if (ours === base) return { status: "merged", markdown: theirs };
+type ConflictResolver = (
+  baseStart: number,
+  baseEnd: number,
+  ours: Hunk[],
+  theirs: Hunk[],
+) => string[] | null;
 
-  const theirsRenamed = renameCollidingIds(base, ours, theirs);
-  const baseLines = base.split("\n");
+/**
+ * Applies both sides' hunks to `base`. Hunks of the two sides that `touches`
+ * joins are settled together. What both added at one spot stays, disk's first,
+ * when `keepsBoth` allows it; `resolve` settles the other differences. Null
+ * when `resolve` gives up.
+ */
+function mergeHunks(
+  base: string[],
+  ours: string[],
+  theirs: string[],
+  touches: (left: Hunk, right: Hunk) => boolean,
+  keepsBoth: (added: string[]) => boolean,
+  resolve: ConflictResolver,
+): string[] | null {
   const hunks = [
-    ...diffLines(baseLines, ours.split("\n"), "ours"),
-    ...diffLines(baseLines, theirsRenamed.split("\n"), "theirs"),
+    ...diffLines(base, ours, "ours"),
+    ...diffLines(base, theirs, "theirs"),
   ].sort(
     (left, right) =>
       left.baseStart - right.baseStart ||
@@ -270,7 +310,7 @@ export function mergeOutsideChange(
     index += 1;
     while (
       index < hunks.length &&
-      group.some((hunk) => hunksOverlap(hunk, hunks[index] as Hunk))
+      group.some((hunk) => touches(hunk, hunks[index] as Hunk))
     ) {
       const next = hunks[index] as Hunk;
       group.push(next);
@@ -279,28 +319,214 @@ export function mergeOutsideChange(
     }
 
     const groupStart = (group[0] as Hunk).baseStart;
-    merged.push(...baseLines.slice(cursor, groupStart));
+    merged.push(...base.slice(cursor, groupStart));
     cursor = groupEnd;
 
     const oursHunks = group.filter((hunk) => hunk.side === "ours");
     const theirsHunks = group.filter((hunk) => hunk.side === "theirs");
-    const oursLines = applySide(baseLines, groupStart, groupEnd, oursHunks);
-    const theirsLines = applySide(baseLines, groupStart, groupEnd, theirsHunks);
+    const oursItems = applySide(base, groupStart, groupEnd, oursHunks);
+    const theirsItems = applySide(base, groupStart, groupEnd, theirsHunks);
 
     if (oursHunks.length === 0) {
-      merged.push(...theirsLines);
-    } else if (theirsHunks.length === 0 || sameLines(oursLines, theirsLines)) {
-      merged.push(...oursLines);
-    } else if (groupStart === groupEnd) {
-      // Both sides only added lines here: keep both, disk's first.
-      merged.push(...theirsLines, ...oursLines);
+      merged.push(...theirsItems);
+    } else if (theirsHunks.length === 0 || sameLines(oursItems, theirsItems)) {
+      merged.push(...oursItems);
+    } else if (
+      groupStart === groupEnd &&
+      keepsBoth([...theirsItems, ...oursItems])
+    ) {
+      merged.push(...theirsItems, ...oursItems);
     } else {
-      return { status: "conflict" };
+      const resolved = resolve(groupStart, groupEnd, oursHunks, theirsHunks);
+      if (!resolved) return null;
+      merged.push(...resolved);
     }
   }
-  merged.push(...baseLines.slice(cursor));
+  merged.push(...base.slice(cursor));
+  return merged;
+}
+
+/** Every CriticMarkup opener closed before the next one opens. */
+function hasWellFormedMarks(text: string): boolean {
+  let open: string | null = null;
+  for (const match of text.matchAll(CRITIC_DELIMITER_PATTERN)) {
+    const [, opener, closer] = match;
+    if (opener) {
+      if (open) return false;
+      open = opener === ">>" ? "<<" : opener;
+    } else if (closer === open) {
+      open = null;
+    } else if (!open) {
+      return false;
+    }
+  }
+  return !open;
+}
+
+/**
+ * Whether two edits of one line belong to the same stretch of words. For one
+ * side that makes them a single rewrite, so a phrase is never half taken; for
+ * the two sides it makes them a conflict.
+ */
+function wordHunksTouch(base: string[], left: Hunk, right: Hunk): boolean {
+  if (hunksOverlap(left, right)) return true;
+  // An insertion (a comment, a highlight, typed words) garbles nothing.
+  if (left.baseStart === left.baseEnd || right.baseStart === right.baseEnd) {
+    return false;
+  }
+  const [first, second] =
+    left.baseStart <= right.baseStart ? [left, right] : [right, left];
+  // A task box and the text of its task are separate things.
+  const marker = base.join("").match(TASK_MARKER_PATTERN)?.[0].length ?? 0;
+  const startOf = (hunk: Hunk) => base.slice(0, hunk.baseStart).join("").length;
+  if (startOf(first) < marker && startOf(second) >= marker) return false;
+
+  const between = base.slice(first.baseEnd, second.baseStart);
+  // So are two sentences, two table cells and two lines.
+  if (PART_BOUNDARY_PATTERN.test(between.join(""))) return false;
+  return (
+    between.filter((token) => WORD_TOKEN.test(token)).length <
+    MIN_WORDS_BETWEEN_REWRITES
+  );
+}
+
+/** Merges the lines both sides changed word by word. */
+function mergeWithinLines(
+  baseLines: string[],
+  oursLines: string[],
+  theirsLines: string[],
+  prefer: Hunk["side"] | undefined,
+): string[] | null {
+  const [base, ours, theirs] = [baseLines, oursLines, theirsLines].map(
+    (lines) => lines.join("\n"),
+  ) as [string, string, string];
+  const tokens = (text: string) => text.match(TOKEN_PATTERN) ?? [];
+  const baseTokens = tokens(base);
+
+  const merged = mergeHunks(
+    baseTokens,
+    tokens(ours),
+    tokens(theirs),
+    (left, right) => wordHunksTouch(baseTokens, left, right),
+    // Two comments can share a spot; two versions of some words cannot.
+    (added) => added.every((token) => token.startsWith("{>>")),
+    (start, end, oursHunks, theirsHunks) =>
+      prefer
+        ? applySide(
+            baseTokens,
+            start,
+            end,
+            prefer === "ours" ? oursHunks : theirsHunks,
+          )
+        : null,
+  )?.join("");
+
+  const preferred = prefer === "ours" ? oursLines : theirsLines;
+  if (merged === undefined) return prefer ? preferred : null;
+  // Two highlights over the same words would nest into broken marks.
+  if (
+    !hasWellFormedMarks(merged) &&
+    [base, ours, theirs].every(hasWellFormedMarks)
+  ) {
+    return prefer ? preferred : null;
+  }
+  return merged.split("\n");
+}
+
+/** Comments of either side that neither side deleted and the merge left out. */
+function lostComments(
+  base: string,
+  sides: readonly string[],
+  markdown: string,
+) {
+  const items = (text: string) => extractRoughdraftReviewIndex(text).items;
+  const kept = new Set(items(markdown).map((item) => item.id));
+  const baseIds = new Set(items(base).map((item) => item.id));
+  const sideItems = sides.map(items);
+  const deleted = new Set(
+    [...baseIds].filter((id) =>
+      sideItems.some((list) => !list.some((item) => item.id === id)),
+    ),
+  );
+  return sideItems.flat().filter((item) => {
+    if (item.kind === "suggestion") return false;
+    if (kept.has(item.id) || deleted.has(item.id)) return false;
+    kept.add(item.id);
+    return true;
+  });
+}
+
+/**
+ * A comment whose highlighted words lost to the other side stays, as a comment
+ * on the document (or a reply in its thread, when the thread survived).
+ */
+function keepLostComments(
+  base: string,
+  sides: readonly string[],
+  markdown: string,
+): string {
+  let result = markdown;
+  for (const item of lostComments(base, sides, markdown)) {
+    const options = {
+      id: item.id,
+      message: item.text,
+      author: item.author ?? "user",
+      at: item.createdAt ?? undefined,
+    };
+    const hasParent =
+      item.parentId !== null &&
+      extractRoughdraftReviewIndex(result).items.some(
+        (other) => other.id === item.parentId,
+      );
+    result = hasParent
+      ? appendRoughdraftReply(result, {
+          ...options,
+          parentId: item.parentId as string,
+        })
+      : appendRoughdraftDocumentComment(result, options);
+  }
+  return result;
+}
+
+export function mergeOutsideChange(
+  base: string,
+  ours: string,
+  theirs: string,
+  { prefer }: OutsideChangeMergeOptions = {},
+): OutsideChangeMergeResult {
+  if (theirs === base || ours === theirs) {
+    return { status: "merged", markdown: ours };
+  }
+  if (ours === base) return { status: "merged", markdown: theirs };
+
+  const theirsRenamed = renameCollidingIds(base, ours, theirs);
+  const baseLines = base.split("\n");
+  const oursLines = ours.split("\n");
+  const theirsLines = theirsRenamed.split("\n");
+  const merged = mergeHunks(
+    baseLines,
+    oursLines,
+    theirsLines,
+    hunksOverlap,
+    // Whole lines both sides added are two additions.
+    () => true,
+    (start, end, oursHunks, theirsHunks) =>
+      mergeWithinLines(
+        baseLines.slice(start, end),
+        applySide(baseLines, start, end, oursHunks),
+        applySide(baseLines, start, end, theirsHunks),
+        prefer,
+      ),
+  );
+  if (!merged) return { status: "conflict" };
 
   const markdown = merged.join("\n");
+  if (prefer) {
+    return {
+      status: "merged",
+      markdown: keepLostComments(base, [ours, theirsRenamed], markdown),
+    };
+  }
   // A merge that loses a comment of either side (two endmatter blocks
   // created at once, say) is not a merge.
   const baseIds = collectReviewIds(base);

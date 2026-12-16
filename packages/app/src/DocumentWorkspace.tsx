@@ -173,11 +173,11 @@ const conflictNoticeCopy: Record<
   },
   conflict: {
     title: "Save conflict",
-    body: "This file changed on disk while you have unsaved edits. Autosave is paused so your draft will not overwrite those changes.",
+    body: "This file changed on disk while you have unsaved edits. Autosave is paused so your draft will not overwrite those changes. Reload from disk or keep your edit: the choice only covers the words you both changed.",
   },
   paused: {
     title: "Autosave paused",
-    body: "Keep editing locally, then reload from disk to discard your draft or overwrite the disk file when you are ready.",
+    body: "Keep editing locally. When you are ready, reload from disk or keep your edit: the choice only covers the words you both changed.",
   },
 };
 
@@ -1448,7 +1448,9 @@ export function DocumentWorkspace({
               onClick={() => void onOverwriteDocumentOnDisk()}
             >
               <Upload className="size-3.5" />
-              Overwrite disk file
+              {documentDiskChangeState === "changed"
+                ? "Overwrite disk file"
+                : "Keep my edit"}
             </Button>
           </div>
         </div>
