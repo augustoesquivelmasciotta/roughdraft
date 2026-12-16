@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { getCriticMarkdownComments } from "../src/critic-markup";
+import {
+  appendRoughdraftDocumentComment,
+  extractRoughdraftReviewIndex,
+} from "../../rfm/src/index";
 import { mergeOutsideChange } from "../src/outside-change-merge";
 
 // A review document the page opened: one comment by the user.
@@ -266,5 +270,134 @@ comments:
       status: "merged",
       markdown: "The review is on Monday. Bring a charged laptop.\n",
     });
+  });
+});
+
+describe("mergeOutsideChange, edits the two sides cannot both take", () => {
+  it("does not slip a typed word in front of the other side's rewrite", () => {
+    const text = "The budget is approved.\n";
+    const ours = "The budget is not approved.\n";
+    const theirs = "The budget is rejected.\n";
+
+    expect(mergeOutsideChange(text, ours, theirs)).toEqual({
+      status: "conflict",
+    });
+    expect(mergeOutsideChange(text, ours, theirs, { prefer: "ours" })).toEqual({
+      status: "merged",
+      markdown: ours,
+    });
+    expect(
+      mergeOutsideChange(text, ours, theirs, { prefer: "theirs" }),
+    ).toEqual({ status: "merged", markdown: theirs });
+  });
+
+  it("keeps the rest of a paragraph when two highlights cross", () => {
+    const text = "Alpha beta gamma delta. The status is open.\n";
+    const ours =
+      'Alpha {==beta gamma==}{>>mine<<}{id="c1" by="user" at="2026-12-16T10:00:00.000Z"} delta. The status is open.\n';
+    const theirs =
+      'Alpha beta {==gamma delta==}{>>yours<<}{id="c2" by="AI" at="2026-12-16T11:00:00.000Z"}. The status is closed.\n';
+
+    const result = mergeOutsideChange(text, ours, theirs, { prefer: "ours" });
+
+    expect(result.status).toBe("merged");
+    if (result.status !== "merged") return;
+    expect(result.markdown).toContain("Alpha {==beta gamma==}{>>mine<<}");
+    expect(result.markdown).toContain("The status is closed.");
+    expect(result.markdown).toContain("yours");
+  });
+
+  it.each([
+    ["no comments yet", "Alpha beta. Delta epsilon.\n"],
+    [
+      "one comment already",
+      `Alpha beta. Delta epsilon.{>>First<<}{#c1}
+
+---
+comments:
+  c1:
+    by: user
+    at: "2026-12-16T09:00:00.000Z"
+`,
+    ],
+  ])("keeps the metadata of a comment from each side, with %s", (_, text) => {
+    const withComment = (
+      markdown: string,
+      anchor: string,
+      message: string,
+      by: string,
+    ) =>
+      appendRoughdraftDocumentComment(markdown, {
+        id: "c2",
+        message,
+        author: by,
+        at: "2026-12-16T10:00:00.000Z",
+      }).replace(
+        anchor,
+        `${anchor}{>>inline ${by}<<}{id="c9${by}" by="${by}"}`,
+      );
+    const ours = withComment(text, "Alpha", "mine", "user");
+    const theirs = withComment(text, "Delta", "yours", "AI");
+
+    for (const prefer of ["ours", "theirs", undefined] as const) {
+      const result = mergeOutsideChange(text, ours, theirs, { prefer });
+
+      expect(result.status).toBe("merged");
+      if (result.status !== "merged") return;
+      const items = extractRoughdraftReviewIndex(result.markdown).items;
+      expect(items).toContainEqual(
+        expect.objectContaining({ text: "mine", author: "user" }),
+      );
+      expect(items).toContainEqual(
+        expect.objectContaining({ text: "yours", author: "AI" }),
+      );
+      expect(result.markdown.match(/^comments:$/gm)).toHaveLength(1);
+    }
+  });
+
+  it("leaves no blank line where a deleted table row was", () => {
+    const table =
+      "| Item | Cost |\n| --- | --- |\n| Rent | 10 |\n| Food | 5 |\n";
+    const ours = table.replace("| Rent | 10 |\n", "");
+    const theirs = table.replace("| 10 |", "| 12 |");
+
+    expect(mergeOutsideChange(table, ours, theirs, { prefer: "ours" })).toEqual(
+      { status: "merged", markdown: ours },
+    );
+  });
+
+  it("keeps an edit of the last paragraph out of the new review metadata", () => {
+    const text = "Intro.\n\nThe budget is open.\n";
+    const ours = appendRoughdraftDocumentComment(
+      text.replace("Intro.\n\n", "Intro.\n"),
+      {
+        id: "c1",
+        message: "mine",
+        author: "user",
+        at: "2026-12-16T10:00:00.000Z",
+      },
+    );
+    const theirs = text.replace("open", "closed");
+
+    const result = mergeOutsideChange(text, ours, theirs, { prefer: "ours" });
+
+    expect(result.status).toBe("merged");
+    if (result.status !== "merged") return;
+    expect(result.markdown).toContain("The budget is closed.\n\n---\n");
+    expect(result.markdown.match(/^---$/gm)).toHaveLength(1);
+  });
+
+  it("does not interleave a suggestion and a highlight of the same word", () => {
+    const text = "The work is done today.\n";
+    const ours =
+      'The work is {~~done~>ready~~}{id="s1" by="user" at="2026-12-16T10:00:00.000Z"} today.\n';
+    const theirs =
+      'The work is {==done ==}{>>sure?<<}{id="c1" by="AI" at="2026-12-16T11:00:00.000Z"}today.\n';
+
+    const result = mergeOutsideChange(text, ours, theirs, { prefer: "theirs" });
+
+    expect(result.status).toBe("merged");
+    if (result.status !== "merged") return;
+    expect(result.markdown).toBe(theirs);
   });
 });

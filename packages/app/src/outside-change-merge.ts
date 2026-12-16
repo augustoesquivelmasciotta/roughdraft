@@ -29,6 +29,12 @@ import {
   appendRoughdraftReply,
   extractRoughdraftReviewIndex,
 } from "../../rfm/src/index";
+import { appendYamlEndmatter, splitYamlDocumentMetadata } from "./markdown";
+import {
+  type EndmatterEntry,
+  parseReviewEndmatter,
+  writeReviewEndmatter,
+} from "./review-endmatter";
 
 export type OutsideChangeMergeResult =
   | { status: "merged"; markdown: string }
@@ -45,10 +51,16 @@ export interface OutsideChangeMergeOptions {
  */
 const MIN_WORDS_BETWEEN_REWRITES = 2;
 const WORD_TOKEN = /^[\p{L}\p{N}_]+$/u;
-// A comment with its attributes and each CriticMarkup delimiter are one token,
+// A comment with its attributes, an attribute block and each delimiter are one
+// token each,
 // so a merge never splits them.
 const TOKEN_PATTERN =
-  /\{>>[\s\S]*?<<\}(?:\{[^{}\n]*\})?|\{==|==\}|\{\+\+|\+\+\}|\{--|--\}|\{~~|~~\}|~>|[\p{L}\p{N}_]+|[^\p{L}\p{N}_]/gu;
+  /\{>>[\s\S]*?<<\}(?:\{[^{}\n]*\})?|\{(?:#|id=|by=)[^{}\n]*\}|\{==|==\}|\{\+\+|\+\+\}|\{--|--\}|\{~~|~~\}|~>|[\p{L}\p{N}_]+|[^\p{L}\p{N}_]/gu;
+// Coarser: a whole marked stretch with its comment is one token, so two
+// highlights that cross are settled whole instead of nesting.
+const MARK_TOKEN_PATTERN =
+  /(?:\{==[\s\S]*?==\}|\{\+\+[\s\S]*?\+\+\}|\{--[\s\S]*?--\}|\{~~[\s\S]*?~~\}|\{>>[\s\S]*?<<\})(?:\{>>[\s\S]*?<<\}|\{(?:#|id=|by=)[^{}\n]*\})*|[\p{L}\p{N}_]+|[^\p{L}\p{N}_]/gu;
+const CRITIC_TOKEN_PATTERN = /\{(?:==|\+\+|--|~~|>>)|(?:==|\+\+|--|~~|<<)\}|~>/;
 const TASK_MARKER_PATTERN = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/;
 const PART_BOUNDARY_PATTERN = /[.!?]\s|\||\n/;
 const CRITIC_DELIMITER_PATTERN = /\{(==|\+\+|--|~~|>>)|(==|\+\+|--|~~|<<)\}/g;
@@ -356,11 +368,19 @@ function hasWellFormedMarks(text: string): boolean {
       open = opener === ">>" ? "<<" : opener;
     } else if (closer === open) {
       open = null;
-    } else if (!open) {
+    } else {
       return false;
     }
   }
   return !open;
+}
+
+/** Typed words, as opposed to a comment, a highlight or a suggestion. */
+function addsPlainWords(hunk: Hunk) {
+  return (
+    hunk.lines.some((token) => WORD_TOKEN.test(token)) &&
+    !hunk.lines.some((token) => CRITIC_TOKEN_PATTERN.test(token))
+  );
 }
 
 /**
@@ -370,10 +390,9 @@ function hasWellFormedMarks(text: string): boolean {
  */
 function wordHunksTouch(base: string[], left: Hunk, right: Hunk): boolean {
   if (hunksOverlap(left, right)) return true;
-  // An insertion (a comment, a highlight, typed words) garbles nothing.
-  if (left.baseStart === left.baseEnd || right.baseStart === right.baseEnd) {
-    return false;
-  }
+  const leftAdds = left.baseStart === left.baseEnd;
+  const rightAdds = right.baseStart === right.baseEnd;
+  if (leftAdds && rightAdds) return false;
   const [first, second] =
     left.baseStart <= right.baseStart ? [left, right] : [right, left];
   // A task box and the text of its task are separate things.
@@ -382,6 +401,15 @@ function wordHunksTouch(base: string[], left: Hunk, right: Hunk): boolean {
   if (startOf(first) < marker && startOf(second) >= marker) return false;
 
   const between = base.slice(first.baseEnd, second.baseStart);
+  if (leftAdds || rightAdds) {
+    // A comment or a highlight garbles nothing. Words one side typed right
+    // against words the other rewrote would read as neither meant.
+    return (
+      left.side !== right.side &&
+      addsPlainWords(leftAdds ? left : right) &&
+      /^[ \t]*$/.test(between.join(""))
+    );
+  }
   // So are two sentences, two table cells and two lines.
   if (PART_BOUNDARY_PATTERN.test(between.join(""))) return false;
   return (
@@ -400,36 +428,42 @@ function mergeWithinLines(
   const [base, ours, theirs] = [baseLines, oursLines, theirsLines].map(
     (lines) => lines.join("\n"),
   ) as [string, string, string];
-  const tokens = (text: string) => text.match(TOKEN_PATTERN) ?? [];
-  const baseTokens = tokens(base);
+  const wellFormed = [base, ours, theirs].every(hasWellFormedMarks);
 
-  const merged = mergeHunks(
-    baseTokens,
-    tokens(ours),
-    tokens(theirs),
-    (left, right) => wordHunksTouch(baseTokens, left, right),
-    // Two comments can share a spot; two versions of some words cannot.
-    (added) => added.every((token) => token.startsWith("{>>")),
-    (start, end, oursHunks, theirsHunks) =>
-      prefer
-        ? applySide(
-            baseTokens,
-            start,
-            end,
-            prefer === "ours" ? oursHunks : theirsHunks,
-          )
-        : null,
-  )?.join("");
-
-  const preferred = prefer === "ours" ? oursLines : theirsLines;
-  if (merged === undefined) return prefer ? preferred : null;
+  const mergeTokens = (pattern: RegExp) => {
+    const tokens = (text: string) => text.match(pattern) ?? [];
+    const baseTokens = tokens(base);
+    return mergeHunks(
+      baseTokens,
+      tokens(ours),
+      tokens(theirs),
+      (left, right) => wordHunksTouch(baseTokens, left, right),
+      // Two comments can share a spot; two versions of some words cannot.
+      (added) => added.every((token) => token.startsWith("{>>")),
+      (start, end, oursHunks, theirsHunks) =>
+        prefer
+          ? applySide(
+              baseTokens,
+              start,
+              end,
+              prefer === "ours" ? oursHunks : theirsHunks,
+            )
+          : null,
+    )?.join("");
+  };
   // Two highlights over the same words would nest into broken marks.
-  if (
-    !hasWellFormedMarks(merged) &&
-    [base, ours, theirs].every(hasWellFormedMarks)
-  ) {
-    return prefer ? preferred : null;
+  const broken = (text: string | undefined) =>
+    text !== undefined && wellFormed && !hasWellFormedMarks(text);
+
+  let merged = mergeTokens(TOKEN_PATTERN);
+  if (broken(merged)) merged = mergeTokens(MARK_TOKEN_PATTERN);
+
+  if (merged === undefined || broken(merged)) {
+    if (!prefer) return null;
+    return prefer === "ours" ? oursLines : theirsLines;
   }
+  // One side deleted these lines: no empty line stays in their place.
+  if (merged === "" && (!oursLines.length || !theirsLines.length)) return [];
   return merged.split("\n");
 }
 
@@ -488,6 +522,150 @@ function keepLostComments(
   return result;
 }
 
+/**
+ * Three-way merge of review entries, field by field. Null when both sides
+ * changed one field differently and nobody has chosen.
+ */
+function mergeEntries(
+  base: Map<string, EndmatterEntry>,
+  ours: Map<string, EndmatterEntry>,
+  theirs: Map<string, EndmatterEntry>,
+  prefer: Hunk["side"] | undefined,
+): Map<string, EndmatterEntry> | null {
+  const same = (left: unknown, right: unknown) =>
+    JSON.stringify(left) === JSON.stringify(right);
+  const merged = new Map<string, EndmatterEntry>();
+  for (const id of new Set([...theirs.keys(), ...ours.keys()])) {
+    const before = base.get(id);
+    const own = ours.get(id);
+    const other = theirs.get(id);
+    if (!own || !other) {
+      // One side added it; an entry the base had was deleted by the other.
+      if (!before) merged.set(id, (own ?? other) as EndmatterEntry);
+      continue;
+    }
+    const entry: EndmatterEntry = {};
+    for (const field of new Set([...Object.keys(other), ...Object.keys(own)])) {
+      let value = own[field];
+      if (!same(own[field], other[field])) {
+        if (same(own[field], before?.[field])) value = other[field];
+        else if (!same(other[field], before?.[field])) {
+          if (!prefer) return null;
+          if (prefer === "theirs") value = other[field];
+        }
+      }
+      if (value !== undefined) entry[field] = value;
+    }
+    merged.set(id, entry);
+  }
+  return merged;
+}
+
+interface DocumentParts {
+  text: string;
+  endmatter: string | null;
+}
+
+/** Merges two rewrites of the review metadata at the end of the file. */
+function mergeEndmatter(
+  base: string | null,
+  ours: string | null,
+  theirs: string | null,
+  prefer: Hunk["side"] | undefined,
+): { endmatter: string | null } | null {
+  const [before, own, other] = [base, ours, theirs].map(parseReviewEndmatter);
+  if (!before || !own || !other) return null;
+  const comments = mergeEntries(
+    new Map(before.commentEntries),
+    new Map(own.commentEntries),
+    new Map(other.commentEntries),
+    prefer,
+  );
+  const suggestions = mergeEntries(
+    new Map(before.suggestionEntries),
+    new Map(own.suggestionEntries),
+    new Map(other.suggestionEntries),
+    prefer,
+  );
+  if (!comments || !suggestions) return null;
+
+  const written = theirs ?? ours;
+  const recorded = new Set(
+    (theirs === null ? own : other).deleted.map((record) => record.id),
+  );
+  return {
+    endmatter: writeReviewEndmatter(written, {
+      comments,
+      suggestions,
+      appendDeleted: own.deleted.filter((record) => !recorded.has(record.id)),
+    }),
+  };
+}
+
+/** Line by line, then word by word where both sides changed a line. */
+function mergeText(
+  base: string,
+  ours: string,
+  theirs: string,
+  prefer: Hunk["side"] | undefined,
+): string | null {
+  const baseLines = base.split("\n");
+  const merged = mergeHunks(
+    baseLines,
+    ours.split("\n"),
+    theirs.split("\n"),
+    hunksOverlap,
+    // Whole lines both sides added are two additions.
+    () => true,
+    (start, end, oursHunks, theirsHunks) =>
+      mergeWithinLines(
+        baseLines.slice(start, end),
+        applySide(baseLines, start, end, oursHunks),
+        applySide(baseLines, start, end, theirsHunks),
+        prefer,
+      ),
+  );
+  return merged?.join("\n") ?? null;
+}
+
+/**
+ * The text and the review metadata after it, merged apart: by lines, an edit of
+ * the last paragraph can land in the YAML, and two new blocks or entries come
+ * out as YAML that drops one of them.
+ */
+function mergeDocument(
+  base: string,
+  ours: string,
+  theirs: string,
+  prefer: Hunk["side"] | undefined,
+): string | null {
+  const [before, own, other] = [base, ours, theirs].map((markdown) => {
+    const { endmatter } = splitYamlDocumentMetadata(markdown);
+    if (!endmatter) return { text: markdown, endmatter };
+    const text = markdown.slice(0, -endmatter.length).replace(/\s*$/, "\n");
+    return { text, endmatter };
+  }) as [DocumentParts, DocumentParts, DocumentParts];
+  const text = mergeText(before.text, own.text, other.text, prefer);
+  if (text === null) return null;
+
+  let endmatter = own.endmatter;
+  if (own.endmatter === before.endmatter) endmatter = other.endmatter;
+  else if (
+    other.endmatter !== before.endmatter &&
+    other.endmatter !== own.endmatter
+  ) {
+    const metadata = mergeEndmatter(
+      before.endmatter,
+      own.endmatter,
+      other.endmatter,
+      prefer,
+    );
+    if (!metadata) return null;
+    endmatter = metadata.endmatter;
+  }
+  return appendYamlEndmatter(text, endmatter);
+}
+
 export function mergeOutsideChange(
   base: string,
   ours: string,
@@ -500,27 +678,9 @@ export function mergeOutsideChange(
   if (ours === base) return { status: "merged", markdown: theirs };
 
   const theirsRenamed = renameCollidingIds(base, ours, theirs);
-  const baseLines = base.split("\n");
-  const oursLines = ours.split("\n");
-  const theirsLines = theirsRenamed.split("\n");
-  const merged = mergeHunks(
-    baseLines,
-    oursLines,
-    theirsLines,
-    hunksOverlap,
-    // Whole lines both sides added are two additions.
-    () => true,
-    (start, end, oursHunks, theirsHunks) =>
-      mergeWithinLines(
-        baseLines.slice(start, end),
-        applySide(baseLines, start, end, oursHunks),
-        applySide(baseLines, start, end, theirsHunks),
-        prefer,
-      ),
-  );
-  if (!merged) return { status: "conflict" };
+  const markdown = mergeDocument(base, ours, theirsRenamed, prefer);
+  if (markdown === null) return { status: "conflict" };
 
-  const markdown = merged.join("\n");
   if (prefer) {
     return {
       status: "merged",

@@ -378,4 +378,125 @@ test.describe("actions on a page the agent edited underneath", () => {
       await expect(fileConflictNotice(page)).toHaveCount(0);
     });
   });
+
+  /** Holds the next request of `method` for the file until released. */
+  async function holdNext(page: Page, method: "GET" | "PUT") {
+    let release = () => {};
+    let held = false;
+    let arrived = () => {};
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      arrived = resolve;
+    });
+    await page.route(/\/api\/markdown-file\b/, async (route) => {
+      if (held || route.request().method() !== method) {
+        await route.fallback();
+        return;
+      }
+      held = true;
+      arrived();
+      await released;
+      await route.fallback();
+    });
+    return { reached, release: () => release() };
+  }
+
+  const PLAN = [
+    "# Plan",
+    "",
+    "Alpha stays here.",
+    "",
+    "The review is on Friday.",
+    "",
+    "Owner: Ana.",
+  ];
+  const PLAN_EDITS: Array<[string, string]> = [["on Friday", "on Tuesday"]];
+
+  test("keeps words typed while an earlier save was on its way", async ({
+    page,
+  }) => {
+    await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+    const save = await holdNext(page, "PUT");
+    await typeOver(page, "stays", "moved");
+    await save.reached;
+    await typeOver(page, "Friday", "Monday");
+    save.release();
+
+    await expect(fileConflictNotice(page)).toBeVisible();
+    await page.getByTestId("file-conflict-action-overwrite").click();
+
+    await expect.poll(fileNow).toContain("on Monday");
+    expect(fileNow()).toContain("Alpha moved here.");
+    await expect(richTextEditor(page)).toContainText("on Monday");
+  });
+
+  test("keeps words typed while a conflict was being resolved", async ({
+    page,
+  }) => {
+    await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+    await typeOver(page, "Friday", "Monday");
+    await expect(fileConflictNotice(page)).toBeVisible();
+
+    const read = await holdNext(page, "GET");
+    await page.getByTestId("file-conflict-action-overwrite").click();
+    await read.reached;
+    await typeOver(page, "Ana", "Carla");
+    read.release();
+
+    await expect.poll(fileNow).toContain("Owner: Carla.");
+    expect(fileNow()).toContain("on Monday");
+    await expect(richTextEditor(page)).toContainText("Owner: Carla.");
+  });
+
+  for (const { button, testId } of [
+    { button: "overwriting", testId: "file-conflict-action-overwrite" },
+    { button: "reloading", testId: "file-conflict-action-reload" },
+  ]) {
+    test(`keeps both sides when ${button} a file that was deleted and written again`, async ({
+      page,
+    }) => {
+      await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+      fs.rmSync(filePath);
+      await expect(fileConflictNotice(page)).toBeVisible();
+      await typeOver(page, "stays", "moved");
+      fs.writeFileSync(filePath, `${PLAN.join("\n")}\n\nAdded by the agent.\n`);
+
+      await page.getByTestId(testId).click();
+
+      await expect.poll(fileNow).toContain("Alpha moved here.");
+      expect(fileNow()).toContain("Added by the agent.");
+      await expect(richTextEditor(page)).toContainText("Added by the agent.");
+      await expect(richTextEditor(page)).toContainText("Alpha moved here.");
+    });
+  }
+
+  test("does not discard the round over edits the page has not shown", async ({
+    page,
+  }) => {
+    filePath = writeProjectFile(projectDir, FILE, `${PLAN.join("\n")}\n`);
+    await openMarkdownFile(page, filePath);
+    await expect(richTextEditor(page)).toBeVisible();
+    await typeOver(page, "stays", "moved");
+    await expect.poll(fileNow).toContain("moved");
+    await expect(documentSaveStatus(page)).toHaveAttribute(
+      "aria-label",
+      "Saved",
+    );
+    const agentVersion = fileNow().replace("on Friday", "on Tuesday");
+    fs.writeFileSync(filePath, agentVersion);
+    await expect(
+      page.getByTestId("document-changed-outside-notice"),
+    ).toBeVisible();
+
+    await page.getByTestId("document-file-menu-trigger").click();
+    const discard = page.getByTestId("document-file-menu-discard-changes");
+    await expect(discard).toHaveText("Recargá (⌘R) antes de descartar");
+    await discard.click();
+    await discard.click();
+    await page.waitForTimeout(1000);
+
+    expect(fileNow()).toBe(agentVersion);
+  });
 });
