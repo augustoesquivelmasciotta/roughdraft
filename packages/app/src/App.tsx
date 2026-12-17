@@ -1642,7 +1642,8 @@ function DocumentApp() {
     const editorDocument = { ...saved, content: result.draft };
     setDocumentPage(editorDocument);
     documentPageRef.current = editorDocument;
-    documentDraftContentRef.current = result.draft;
+    // Not the draft ref: the editor keeps it current, and it may already hold
+    // words typed while this save was on its way.
     mergeBaseRef.current = result.draft;
     // A read made while the write was in flight can be newer than it.
     if (!result.overtaken) {
@@ -1965,20 +1966,81 @@ function DocumentApp() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [documentDiskChangeState]);
 
-  const handleReloadDocumentFromDisk = useCallback(async () => {
-    const currentBackend = backendRef.current;
-    const currentPath = activeDocumentPathRef.current;
-    if (!currentBackend || !currentPath) return;
+  // Shows what is on disk in place of what the editor holds.
+  const replaceWithDocument = useCallback(
+    (nextDocument: Page, resetKey: string) => {
+      applyDocumentPage(nextDocument);
+      documentDirtyRef.current = false;
+      handleDocumentSaveStateChange("saved");
+      setDocumentDiskChangeState("clean");
+      setDocumentChangedOutside(false);
+      setDocumentForceResetKey(resetKey);
+    },
+    [applyDocumentPage, handleDocumentSaveStateChange],
+  );
 
-    const nextDocument = await currentBackend.getMarkdownFile(currentPath);
-    applyDocumentPage(nextDocument);
-    documentDirtyRef.current = false;
-    setDocumentDiskChangeState("clean");
-    setDocumentChangedOutside(false);
-    setDocumentForceResetKey(
-      `${currentPath}:${nextDocument.version ?? Date.now()}`,
-    );
-  }, [applyDocumentPage]);
+  // Settles a save conflict. `prefer` picks whose words win where both sides
+  // changed the same ones; every other change stays, the file's and the
+  // draft's. The result is written, and the page shows it.
+  const resolveDiskConflict = useCallback(
+    async (prefer: "ours" | "theirs") => {
+      const currentBackend = backendRef.current;
+      const currentPath = activeDocumentPathRef.current;
+      const currentDocument = documentPageRef.current;
+      if (!currentBackend || !currentPath || !currentDocument) return;
+
+      let draft = documentDraftContentRef.current ?? currentDocument.content;
+      let base = mergeBaseRef.current ?? currentDocument.content;
+
+      for (let conflicts = 0; ; ) {
+        const disk = await currentBackend.getMarkdownFile(currentPath);
+        const merged = mergeOutsideChange(base, draft, disk.content, {
+          prefer,
+        });
+        if (merged.status === "conflict") return;
+
+        let saved: Page = disk;
+        if (merged.markdown !== disk.content) {
+          try {
+            saved = (await currentBackend.saveMarkdownFile(
+              currentPath,
+              merged.markdown,
+              disk.version,
+            )) ?? { ...disk, content: merged.markdown };
+          } catch (error) {
+            // Written again meanwhile: merge onto that version.
+            if (error instanceof MarkdownFileConflictError && conflicts++ < 2) {
+              continue;
+            }
+            throw error;
+          }
+        }
+
+        // Words typed while this ran are merged too before the page shows the
+        // result, or showing it would drop them.
+        const latest = documentDraftContentRef.current ?? draft;
+        if (latest !== draft) {
+          base = draft;
+          draft = latest;
+          continue;
+        }
+
+        replaceWithDocument(
+          saved,
+          `${currentPath}:${saved.version ?? Date.now()}:${prefer}`,
+        );
+        return;
+      }
+    },
+    [replaceWithDocument],
+  );
+
+  // Reloading keeps the edits that were never saved: only where both changed
+  // the same words does the file win.
+  const handleReloadDocumentFromDisk = useCallback(
+    () => resolveDiskConflict("theirs"),
+    [resolveDiskConflict],
+  );
 
   const handleKeepEditingWithoutAutosave = useCallback(() => {
     setDocumentDiskChangeState("paused");
@@ -1990,6 +2052,20 @@ function DocumentApp() {
     const currentDocument = documentPageRef.current;
     if (!currentBackend || !currentPath || !currentDocument) return;
 
+    // Never the whole draft over a file that is there: it holds changes this
+    // page has not shown. That includes a deleted file that was written again.
+    const fileExists =
+      documentDiskChangeState !== "changed" ||
+      (await currentBackend.getMarkdownFile(currentPath).then(
+        () => true,
+        () => false,
+      ));
+    if (fileExists) {
+      await resolveDiskConflict("ours");
+      return;
+    }
+
+    // The file is gone: the draft is all there is to write.
     const content = documentDraftContentRef.current ?? currentDocument.content;
     const firstLine = content.split("\n")[0] || "";
     const fallbackTitle =
@@ -2004,20 +2080,31 @@ function DocumentApp() {
       title,
     };
 
-    applyDocumentPage(savedDocument);
-    documentDirtyRef.current = false;
-    handleDocumentSaveStateChange("saved");
-    setDocumentDiskChangeState("clean");
-    setDocumentChangedOutside(false);
-    setDocumentForceResetKey(
+    replaceWithDocument(
+      savedDocument,
       `${currentPath}:${savedDocument.version ?? Date.now()}:overwrite`,
     );
-  }, [applyDocumentPage, handleDocumentSaveStateChange]);
+  }, [documentDiskChangeState, replaceWithDocument, resolveDiskConflict]);
 
   const handleDiscardReviewChanges = useCallback(async () => {
     const currentBackend = backendRef.current;
     const currentPath = activeDocumentPathRef.current;
     if (!currentBackend?.restoreReviewRound || !currentPath) return;
+
+    // Discarding goes back over what the page shows. Changes it has not
+    // loaded were never seen: the reload comes first.
+    const disk = await currentBackend.getMarkdownFile(currentPath);
+    if (
+      disk.content !== mergeBaseRef.current &&
+      disk.content !== documentDraftContentRef.current
+    ) {
+      diskDocumentRef.current = {
+        content: disk.content,
+        version: disk.version,
+      };
+      setDocumentChangedOutside(true);
+      return false;
+    }
 
     const restored = await currentBackend.restoreReviewRound(currentPath);
     applyDocumentPage(restored);
@@ -2029,6 +2116,7 @@ function DocumentApp() {
     setDocumentForceResetKey(
       `${currentPath}:${restored.version ?? Date.now()}:discard`,
     );
+    return true;
   }, [applyDocumentPage, handleDocumentSaveStateChange]);
 
   const handleCompleteReview = useCallback(

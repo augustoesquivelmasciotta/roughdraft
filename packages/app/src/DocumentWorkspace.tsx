@@ -173,11 +173,11 @@ const conflictNoticeCopy: Record<
   },
   conflict: {
     title: "Save conflict",
-    body: "This file changed on disk while you have unsaved edits. Autosave is paused so your draft will not overwrite those changes.",
+    body: "This file changed on disk while you have unsaved edits. Autosave is paused so your draft will not overwrite those changes. Reload from disk or keep your edit: the choice only covers the words you both changed.",
   },
   paused: {
     title: "Autosave paused",
-    body: "Keep editing locally, then reload from disk to discard your draft or overwrite the disk file when you are ready.",
+    body: "Keep editing locally. When you are ready, reload from disk or keep your edit: the choice only covers the words you both changed.",
   },
 };
 
@@ -524,7 +524,8 @@ interface DocumentWorkspaceProps {
     options?: CompleteReviewOptions,
   ) => Promise<{ delivered: boolean }>;
   /** Throws the reviewer's changes of this round away. Absent in the preview. */
-  onDiscardReviewChanges?: () => void | Promise<void>;
+  /** Resolves false when nothing was discarded. */
+  onDiscardReviewChanges?: () => unknown;
   /**
    * Whether a delivered Done Reviewing closes the window (or tells the tab
    * window to close the tab). Off in the preview, which has nothing to close.
@@ -967,6 +968,8 @@ export function DocumentWorkspace({
   }, [discardArmed]);
 
   const handleDiscardClick = useCallback(async () => {
+    // Changes on disk the page has not shown would go unseen.
+    if (documentChangedOutside) return;
     if (!discardArmed) {
       setDiscardArmed(true);
       return;
@@ -974,9 +977,9 @@ export function DocumentWorkspace({
 
     setDiscardArmed(false);
     setFileCopyMenuOpen(false);
-    await onDiscardReviewChanges?.();
-    setReviewRoundChanged(false);
-  }, [discardArmed, onDiscardReviewChanges]);
+    const discarded = await onDiscardReviewChanges?.();
+    if (discarded !== false) setReviewRoundChanged(false);
+  }, [discardArmed, documentChangedOutside, onDiscardReviewChanges]);
 
   const handleCopyFileMenuAction = useCallback(
     async (action: FileCopyAction) => {
@@ -1448,7 +1451,9 @@ export function DocumentWorkspace({
               onClick={() => void onOverwriteDocumentOnDisk()}
             >
               <Upload className="size-3.5" />
-              Overwrite disk file
+              {documentDiskChangeState === "changed"
+                ? "Overwrite disk file"
+                : "Keep my edit"}
             </Button>
           </div>
         </div>
@@ -1590,9 +1595,11 @@ export function DocumentWorkspace({
                                     aria-hidden="true"
                                   />
                                   <span className="truncate">
-                                    {discardArmed
-                                      ? "¿Descartar todo? Tocá de nuevo"
-                                      : "Descartar cambios"}
+                                    {documentChangedOutside
+                                      ? "Recargá (⌘R) antes de descartar"
+                                      : discardArmed
+                                        ? "¿Descartar todo? Tocá de nuevo"
+                                        : "Descartar cambios"}
                                   </span>
                                 </button>
                               }
