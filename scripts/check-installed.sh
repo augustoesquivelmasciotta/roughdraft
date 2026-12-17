@@ -14,7 +14,7 @@
 #                           notification; ~/.claude/rules/job-failures.md)
 #
 # Env: ROUGHDRAFT_INSTALL_PREFIX (default ~/.local),
-#      ROUGHDRAFT_MAINTENANCE_DIR (default ~/.claude-tlon2/maintenance/roughdraft-fork),
+#      ROUGHDRAFT_MAINTENANCE_DIR (default $HOME/.local/state/claude-maintenance/roughdraft-fork),
 #      ROUGHDRAFT_JOB_FAILURE (default ~/.claude/bin/job-failure),
 #      ROUGHDRAFT_CHECK_QUIET=1 to skip the failure task
 
@@ -23,7 +23,7 @@ set -u
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix="${ROUGHDRAFT_INSTALL_PREFIX:-$HOME/.local}"
 stamp="$prefix/lib/node_modules/roughdraft/packages/server/dist/build-info.json"
-maintenance_dir="${ROUGHDRAFT_MAINTENANCE_DIR:-$HOME/.claude-tlon2/maintenance/roughdraft-fork}"
+maintenance_dir="${ROUGHDRAFT_MAINTENANCE_DIR:-$HOME/.local/state/claude-maintenance/roughdraft-fork}"
 status_file="$maintenance_dir/status/last-check.json"
 log_file="$maintenance_dir/logs/check-$(date +%Y-%m-%d).log"
 job_failure="${ROUGHDRAFT_JOB_FAILURE:-$HOME/.claude/bin/job-failure}"
