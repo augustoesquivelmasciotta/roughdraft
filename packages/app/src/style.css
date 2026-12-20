@@ -660,6 +660,13 @@
     @apply opacity-100;
   }
 
+  /* controlsList="nofullscreen" only greys the native fullscreen icon out;
+     our expand button replaces it, so the icon is removed from our players. */
+  .rd-video-player video::-webkit-media-controls-fullscreen-button,
+  .rd-video-overlay video::-webkit-media-controls-fullscreen-button {
+    display: none;
+  }
+
   .rd-video-message {
     @apply rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground;
   }

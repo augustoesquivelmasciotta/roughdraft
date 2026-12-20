@@ -96,6 +96,39 @@ test.describe("inline video full screen (regression guard)", () => {
       ),
     ).toBe(true);
     await expect(toggle(page)).toHaveAttribute("aria-label", "Full screen");
+    // The native icon is removed, not just greyed out. Chrome does not report
+    // its pseudo-element through getComputedStyle, so compare what is drawn:
+    // the control bar with our rule, and with the rule overridden (the icon
+    // comes back), must differ.
+    await media(page).evaluate((el) => (el as HTMLVideoElement).pause());
+    const controlBar = async () => {
+      await media(page).hover();
+      const box = await media(page).boundingBox();
+      if (!box) throw new Error("video has no box");
+      const clip = {
+        x: box.x,
+        y: box.y + box.height - 50,
+        width: box.width,
+        height: 50,
+      };
+      // The bar fades in on hover: wait until two shots in a row agree.
+      let previous = await page.screenshot({ clip });
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        await page.waitForTimeout(150);
+        const next = await page.screenshot({ clip });
+        if (next.equals(previous)) return next;
+        previous = next;
+      }
+      throw new Error("the control bar never settled");
+    };
+    const hidden = await controlBar();
+    const style = await page.addStyleTag({
+      content:
+        "video::-webkit-media-controls-fullscreen-button { display: block !important; }",
+    });
+    const shown = await controlBar();
+    expect(hidden.equals(shown)).toBe(false);
+    await style.evaluate((el) => el.remove());
   });
 
   test("the button covers the viewport, keeps playing, and Esc closes it @smoke", async ({
