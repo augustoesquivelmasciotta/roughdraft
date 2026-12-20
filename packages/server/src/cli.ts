@@ -1434,22 +1434,29 @@ function printCommandHelp(
   if (command === "unanswered") {
     log("Usage:");
     log(
-      "  roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]",
+      "  roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...]",
     );
     log("");
-    log("Lists the comments a reviewer wrote that no agent has answered: the");
+    log("Lists the comments a reviewer wrote that no agent has answered. The");
+    log('reviewer is "user" by default (--reviewer changes that), and so is a');
+    log("comment with no author; every other author is an agent, whatever its");
     log(
-      "comments (and replies) by anyone other than the agent, in a thread that is",
+      "label (AI, agent, claude...). A thread that is not resolved is listed once,",
     );
     log(
-      "not resolved, with no agent reply after them. Files are read straight from",
+      "through its newest reviewer comment or reply, when no agent entry comes after",
     );
     log(
-      "disk: no server is started or needed. A directory is scanned recursively",
+      "it. Files are read straight from disk: no server is started or needed. A",
     );
-    log("for .md files (default: the current directory). Always exits 0.");
+    log("directory is scanned recursively for .md files (default: the current");
+    log("directory). Always exits 0.");
     log("");
     log("Flags:");
+    log(
+      "  --reviewer <name>    An author that counts as the reviewer (repeatable);",
+    );
+    log('                       replaces the default "user"');
     log(
       "  --older-than <min>   Only comments written at least this many minutes ago",
     );
@@ -3905,7 +3912,7 @@ async function runMode(
 }
 
 const UNANSWERED_USAGE =
-  "Usage: roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]";
+  "Usage: roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...]";
 
 function formatAge(minutes: number | null): string {
   if (minutes === null) return "age unknown";
@@ -3921,6 +3928,7 @@ function runUnanswered(
 ): number {
   let json = globalJson;
   let olderThan: number | undefined;
+  const reviewers: string[] = [];
   const targets: string[] = [];
 
   try {
@@ -3947,6 +3955,14 @@ function runUnanswered(
           throw new Error("--older-than needs a number of minutes.");
         }
         olderThan = minutes;
+      } else if (arg === "--reviewer" || arg.startsWith("--reviewer=")) {
+        const value =
+          arg === "--reviewer"
+            ? takeFlagValue(args, index, arg).value
+            : arg.slice("--reviewer=".length);
+        if (arg === "--reviewer") index += 1;
+        if (!value.trim()) throw new Error("--reviewer needs a name.");
+        reviewers.push(value.trim());
       } else if (arg.startsWith("-") && arg.length > 1) {
         throw new Error(`Unknown flag: ${arg}`);
       } else {
@@ -3964,6 +3980,7 @@ function runUnanswered(
   );
   const { comments, problems } = scanUnanswered(resolved, {
     olderThanMinutes: olderThan,
+    reviewers,
   });
   for (const problem of problems) deps.error(problem);
 

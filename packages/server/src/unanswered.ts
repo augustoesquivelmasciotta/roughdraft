@@ -4,7 +4,6 @@ import {
   extractRoughdraftReviewIndex,
   type RfmReviewItem,
 } from "@roughdraft/rfm";
-import { isAgentAuthored } from "./review-comments.js";
 
 /** One reviewer comment (or reply) that no agent has answered since. */
 export interface UnansweredComment {
@@ -21,6 +20,9 @@ export interface UnansweredComment {
   /** The comment's own text, shortened. */
   text: string;
 }
+
+/** Authors that count as the reviewer unless `--reviewer` says otherwise. */
+export const DEFAULT_REVIEWERS = ["user"];
 
 const EXCERPT_LENGTH = 80;
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git"]);
@@ -39,17 +41,31 @@ function timeOf(item: RfmReviewItem): number | null {
 }
 
 /**
- * The comments in one document that wait for an agent: written by someone
- * other than the agent, in a thread that is not resolved, with no agent
- * reply after them in the same thread. A reply that answers a later reply
- * counts, so `c1` (reviewer), `c2` (agent, re c1), `c3` (reviewer, re c2)
- * leaves only `c3` waiting. "After" follows `at=` when both items have one,
- * and the order in the file otherwise. Suggestions are not comments.
+ * The comments in one document that wait for an agent. Only the reviewer is
+ * known: `by="user"` unless `options.reviewers` says otherwise (names match
+ * ignoring case), and a comment with no `by` counts as the reviewer. Every
+ * other author is an agent, whatever the label (`AI`, `agent`, `claude`...).
+ * A thread that is not resolved is listed once, through its newest reviewer
+ * entry (comment or reply), and only when no agent entry (comment or reply)
+ * comes after it. A reply that answers a later reply counts: `c1` (reviewer),
+ * `c2` (agent, re c1), `c3` (reviewer, re c2) leaves only `c3` waiting.
+ * "After" follows `at=` when both entries have one, and the order in the file
+ * otherwise. Agent entries are never listed. Suggestions are not comments.
  */
 export function findUnansweredComments(
   markdown: string,
-  options: { path: string; now?: number },
+  options: { path: string; now?: number; reviewers?: string[] },
 ): UnansweredComment[] {
+  const reviewerNames = new Set(
+    (options.reviewers && options.reviewers.length > 0
+      ? options.reviewers
+      : DEFAULT_REVIEWERS
+    ).map((name) => name.trim().toLowerCase()),
+  );
+  const isReviewer = (item: RfmReviewItem): boolean => {
+    const author = item.author?.trim();
+    return !author || reviewerNames.has(author.toLowerCase());
+  };
   const now = options.now ?? Date.now();
   const items = extractRoughdraftReviewIndex(markdown).items;
   const byId = new Map(items.map((item) => [item.id, item]));
@@ -89,25 +105,30 @@ export function findUnansweredComments(
   for (const [rootId, members] of threads) {
     const root = byId.get(rootId);
     if (root?.status === "resolved") continue;
-    const agentReplies = members.filter(
-      (item) => item.kind === "reply" && isAgentAuthored(item),
-    );
+    let newestReviewer: RfmReviewItem | null = null;
     for (const item of members) {
-      if (isAgentAuthored(item)) continue;
-      if (agentReplies.some((reply) => isAfter(reply, item))) continue;
-      const at = timeOf(item);
-      waiting.push({
-        path: options.path,
-        id: item.id,
-        kind: item.kind as "comment" | "reply",
-        author: item.author,
-        at: item.createdAt,
-        ageMinutes:
-          at === null ? null : Math.max(0, Math.floor((now - at) / 60_000)),
-        anchor: excerpt(root?.anchorText ?? item.anchorText),
-        text: excerpt(item.text),
-      });
+      if (!isReviewer(item)) continue;
+      if (newestReviewer === null || isAfter(item, newestReviewer)) {
+        newestReviewer = item;
+      }
     }
+    if (newestReviewer === null) continue;
+    const newest = newestReviewer;
+    if (members.some((item) => !isReviewer(item) && isAfter(item, newest))) {
+      continue;
+    }
+    const at = timeOf(newest);
+    waiting.push({
+      path: options.path,
+      id: newest.id,
+      kind: newest.kind as "comment" | "reply",
+      author: newest.author,
+      at: newest.createdAt,
+      ageMinutes:
+        at === null ? null : Math.max(0, Math.floor((now - at) / 60_000)),
+      anchor: excerpt(root?.anchorText ?? newest.anchorText),
+      text: excerpt(newest.text),
+    });
   }
   return waiting.sort(
     (a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0),
@@ -152,7 +173,11 @@ export interface ScanUnansweredResult {
  */
 export function scanUnanswered(
   targets: string[],
-  options: { now?: number; olderThanMinutes?: number } = {},
+  options: {
+    now?: number;
+    olderThanMinutes?: number;
+    reviewers?: string[];
+  } = {},
 ): ScanUnansweredResult {
   const problems: string[] = [];
   const files: string[] = [];
@@ -187,6 +212,7 @@ export function scanUnanswered(
     for (const comment of findUnansweredComments(markdown, {
       path: file,
       now: options.now,
+      reviewers: options.reviewers,
     })) {
       if (
         options.olderThanMinutes !== undefined &&

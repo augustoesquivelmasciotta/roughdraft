@@ -276,14 +276,14 @@ ROUGHDRAFT_WATCH_MONITOR_MS
 ### `roughdraft unanswered`
 
 ```text
-roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]
+roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...]
 ```
 
 Lists the comments a reviewer wrote that no agent has answered, so an agent that missed a round can find them. It reads the `.md` files straight from disk: no server is started or needed, and nothing is watched. A directory is scanned recursively for `*.md` (hidden directories and `node_modules` are skipped); with no argument it scans the current directory.
 
-A comment or reply counts as unanswered when its author is anyone other than the agent (`by: AI`), its thread is not resolved, and no agent reply follows it in the thread. A reply to a later reply counts: with `c1` (reviewer), `c2` (agent, `re: c1`) and `c3` (reviewer, `re: c2`), only `c3` is listed. "Follows" is judged by the `at:` times, and by the order in the file when a time is missing. Suggestions are not comments and are not listed.
+The reviewer is `by: user` by default, and so is a comment with no `by`; every other author is an agent, whatever its label (`AI`, `agent`, `claude`, `Study Hub`...). `--reviewer <name>` (repeatable, names match ignoring case) replaces that default list. A thread that is not resolved is listed once, through its newest reviewer comment or reply, and only when no agent comment or reply comes after it. A reply to a later reply counts: with `c1` (reviewer), `c2` (agent, `re: c1`) and `c3` (reviewer, `re: c2`), only `c3` is listed. "After" is judged by the `at:` times, and by the order in the file when a time is missing. Agent entries are never listed. Suggestions are not comments and are not listed.
 
-Each line gives the document, the comment id, its age and the text it is anchored to. With `--json` the output is an array of `{ path, id, kind, author, at, ageMinutes, anchor, text }` (`ageMinutes` is `null` when the comment has no `at:`). `--older-than <minutes>` keeps only comments at least that old. The exit code is always `0`, also when nothing is unanswered or a path is missing (a missing path is reported on stderr).
+Each line gives the document, the comment id, its age and the text it is anchored to. With `--json` the output is an array of `{ path, id, kind, author, at, ageMinutes, anchor, text }` (`ageMinutes` is `null` when the comment has no `at:`). `--older-than <minutes>` keeps only comments at least that old, and `--reviewer <name>` is described above. The exit code is always `0`, also when nothing is unanswered or a path is missing (a missing path is reported on stderr).
 
 Development-only environment variables:
 

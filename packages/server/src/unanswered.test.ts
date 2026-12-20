@@ -121,16 +121,139 @@ describe("findUnansweredComments", () => {
     expect(find(markdown).map((item) => item.id)).toEqual(["c3"]);
   });
 
-  it("counts any non-agent author as a reviewer", () => {
+  it("treats only by=user as the reviewer by default; other authors are agents", () => {
     const markdown = document(
       "A {==b==}{>>x<<}{#c1} and {==d==}{>>y<<}{#c2}.",
       [
-        entry("c1", "Augusto", "2026-12-20T11:00:00.000Z"),
+        entry("c1", "user", "2026-12-20T11:00:00.000Z"),
         entry("c2", "AI", "2026-12-20T11:01:00.000Z"),
       ].join("\n"),
     );
 
     expect(find(markdown).map((item) => item.id)).toEqual(["c1"]);
+  });
+
+  it("does not list an agent comment, whatever the label", () => {
+    for (const label of ["AI", "agent", "claude", "Claude", "Study Hub"]) {
+      const markdown = document(
+        "A {==b==}{>>x<<}{#c1} c.",
+        entry("c1", `"${label}"`, "2026-12-20T11:00:00.000Z"),
+      );
+      expect(find(markdown), label).toEqual([]);
+    }
+  });
+
+  it("counts a reply by any agent label as an answer", () => {
+    for (const label of ["AI", "agent", "claude", "Claude", "Study Hub"]) {
+      const markdown = document(
+        "A {==b==}{>>x<<}{#c1} c.\n\n{>>Done.<<}{#c2}",
+        [
+          entry("c1", "user", "2026-12-20T11:00:00.000Z"),
+          entry("c2", `"${label}"`, "2026-12-20T11:05:00.000Z", "c1"),
+        ].join("\n"),
+      );
+      expect(find(markdown), label).toEqual([]);
+    }
+  });
+
+  it("lists a reviewer reply that follows an answer by an agent label", () => {
+    for (const label of ["agent", "Claude", "Study Hub"]) {
+      const markdown = document(
+        "A {==b==}{>>x<<}{#c1} c.\n\n{>>Done.<<}{#c2}\n\n{>>No.<<}{#c3}",
+        [
+          entry("c1", "user", "2026-12-20T11:00:00.000Z"),
+          entry("c2", `"${label}"`, "2026-12-20T11:05:00.000Z", "c1"),
+          entry("c3", "user", "2026-12-20T11:10:00.000Z", "c2"),
+        ].join("\n"),
+      );
+      expect(
+        find(markdown).map((item) => item.id),
+        label,
+      ).toEqual(["c3"]);
+    }
+  });
+
+  it("lists a thread once, through its newest reviewer entry", () => {
+    const markdown = document(
+      "A {==b==}{>>x<<}{#c1} c.\n\n{>>more<<}{#c2}\n\n{>>again<<}{#c3}",
+      [
+        entry("c1", "user", "2026-12-20T11:00:00.000Z"),
+        entry("c2", "user", "2026-12-20T11:05:00.000Z", "c1"),
+        entry("c3", "user", "2026-12-20T11:10:00.000Z", "c1"),
+      ].join("\n"),
+    );
+
+    expect(find(markdown).map((item) => item.id)).toEqual(["c3"]);
+  });
+
+  it("does not list a thread whose newest entry is the agent's, even when the agent opened it", () => {
+    const markdown = document(
+      "A {==b==}{>>x<<}{#c1} c.\n\n{>>ok<<}{#c2}\n\n{>>noted<<}{#c3}",
+      [
+        entry("c1", "claude", "2026-12-20T11:00:00.000Z"),
+        entry("c2", "user", "2026-12-20T11:05:00.000Z", "c1"),
+        entry("c3", "Study Hub", "2026-12-20T11:10:00.000Z", "c1"),
+      ].join("\n"),
+    );
+
+    expect(find(markdown)).toEqual([]);
+  });
+
+  it("lists a reviewer reply to an agent-opened thread", () => {
+    const markdown = document(
+      "A {==b==}{>>x<<}{#c1} c.\n\n{>>why<<}{#c2}",
+      [
+        entry("c1", "agent", "2026-12-20T11:00:00.000Z"),
+        entry("c2", "user", "2026-12-20T11:05:00.000Z", "c1"),
+      ].join("\n"),
+    );
+
+    expect(find(markdown).map((item) => item.id)).toEqual(["c2"]);
+  });
+
+  it("follows file order when the entries have no time", () => {
+    const withAgentLast = [
+      'A {==b==}{>>x<<}{id="c1" by="user"} c.',
+      '{>>Done.<<}{id="c2" by="agent" re="c1"}',
+    ].join("\n");
+    const withUserLast = [
+      'A {==b==}{>>x<<}{id="c1" by="agent"} c.',
+      '{>>Why?<<}{id="c2" by="user" re="c1"}',
+    ].join("\n");
+
+    expect(find(withAgentLast)).toEqual([]);
+    expect(find(withUserLast).map((item) => item.id)).toEqual(["c2"]);
+  });
+
+  it("counts a comment with no author as the reviewer", () => {
+    const markdown = 'A {==b==}{>>x<<}{id="c1"} c.\n';
+
+    expect(find(markdown).map((item) => item.id)).toEqual(["c1"]);
+  });
+
+  it("takes the reviewer list from options, replacing the default", () => {
+    const markdown = document(
+      "A {==b==}{>>x<<}{#c1} and {==d==}{>>y<<}{#c2}.",
+      [
+        entry("c1", "user", "2026-12-20T11:00:00.000Z"),
+        entry("c2", "Augusto", "2026-12-20T11:01:00.000Z"),
+      ].join("\n"),
+    );
+
+    expect(
+      findUnansweredComments(markdown, {
+        path: "/d.md",
+        now: NOW,
+        reviewers: ["augusto"],
+      }).map((item) => item.id),
+    ).toEqual(["c2"]);
+    expect(
+      findUnansweredComments(markdown, {
+        path: "/d.md",
+        now: NOW,
+        reviewers: ["user", "Augusto"],
+      }).map((item) => item.id),
+    ).toEqual(["c1", "c2"]);
   });
 
   it("skips resolved threads", () => {
@@ -290,6 +413,33 @@ describe("roughdraft unanswered", () => {
     expect(await runCli(["unanswered"], deps())).toBe(0);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/^d\.md {2}c1 {2}.+ on "b"$/);
+  });
+
+  it("takes --reviewer (repeatable) from the command line", async () => {
+    fs.writeFileSync(
+      path.join(dir, "d.md"),
+      document(
+        "A {==b==}{>>x<<}{#c1} and {==d==}{>>y<<}{#c2}.",
+        [
+          entry("c1", "user", "2026-12-20T10:00:00.000Z"),
+          entry("c2", "Augusto", "2026-12-20T10:01:00.000Z"),
+        ].join("\n"),
+      ),
+    );
+    const ids = async (extra: string[]) => {
+      logs.length = 0;
+      await runCli(["unanswered", dir, "--json", ...extra], deps());
+      return (JSON.parse(logs.join("\n")) as Array<{ id: string }>).map(
+        (item) => item.id,
+      );
+    };
+
+    expect(await ids([])).toEqual(["c1"]);
+    expect(await ids(["--reviewer", "Augusto"])).toEqual(["c2"]);
+    expect(await ids(["--reviewer=user", "--reviewer", "Augusto"])).toEqual([
+      "c1",
+      "c2",
+    ]);
   });
 
   it("exits 0 with a message on stderr for a missing path", async () => {
