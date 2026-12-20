@@ -34,6 +34,7 @@ import {
   rawMarkdownBlockTypeAttribute,
   toHtml,
 } from "./markdown";
+import { ImageLightbox } from "./image-lightbox";
 import { attachVideoPlayers, VideoEmbeds } from "./video-embeds";
 
 declare module "@tiptap/core" {
@@ -1384,5 +1385,6 @@ export function createEditorExtensions(
       inline: false,
     }),
     VideoEmbeds,
+    ImageLightbox,
   ];
 }

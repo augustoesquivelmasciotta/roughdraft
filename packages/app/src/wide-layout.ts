@@ -18,3 +18,23 @@ export function markdownHasTable(markdown: string): boolean {
   }
   return false;
 }
+
+// A markdown image is `![alt](target)`. Code fences can show the same text, so
+// they are skipped, and so are video embeds, which draw a player instead.
+const IMAGE_SYNTAX = /!\[[^\]]*\]\(\s*<?([^)\s>]+)/g;
+const VIDEO_TARGET = /\.(mp4|mov|webm)([?#].*)?$/i;
+
+export function markdownHasImage(markdown: string): boolean {
+  let inFence = false;
+  for (const line of markdown.split("\n")) {
+    if (FENCE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    for (const match of line.matchAll(IMAGE_SYNTAX)) {
+      if (!VIDEO_TARGET.test(match[1] ?? "")) return true;
+    }
+  }
+  return false;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { markdownHasTable } from "../src/wide-layout";
+import { markdownHasImage, markdownHasTable } from "../src/wide-layout";
 
 describe("markdownHasTable", () => {
   it("detects a GFM table", () => {
@@ -20,5 +20,18 @@ describe("markdownHasTable", () => {
     expect(
       markdownHasTable("```\n| a | b |\n|---|---|\n```\n\nplain text"),
     ).toBe(false);
+  });
+});
+
+describe("markdownHasImage", () => {
+  it("detects an image", () => {
+    expect(markdownHasImage("text\n\n![alt](img/a.png)\n")).toBe(true);
+    expect(markdownHasImage('![](a.png "title")')).toBe(true);
+  });
+
+  it("ignores links, video embeds and images inside a code fence", () => {
+    expect(markdownHasImage("[a link](a.png)")).toBe(false);
+    expect(markdownHasImage("![demo](clips/demo.mp4)")).toBe(false);
+    expect(markdownHasImage("```\n![alt](a.png)\n```\n")).toBe(false);
   });
 });

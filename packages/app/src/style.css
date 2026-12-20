@@ -600,8 +600,14 @@
     @apply my-6 border-0 border-t border-slate-200 dark:border-slate-700;
   }
 
+  /* An image never grows past its own size or its container, keeps its
+     aspect ratio, and is never taller than about one screen (the lightbox
+     shows it whole). Clicking it opens the lightbox. */
   .tiptap img {
     @apply my-4 block h-auto max-w-full rounded-2xl;
+    width: auto;
+    max-height: 85vh;
+    cursor: zoom-in;
   }
 
   /* A video player: a widget beside the block that holds the video's link or
@@ -665,6 +671,70 @@
   .rd-video-player video::-webkit-media-controls-fullscreen-button,
   .rd-video-overlay video::-webkit-media-controls-fullscreen-button {
     display: none;
+  }
+
+  /* The image lightbox: a full-window overlay above everything else. */
+  .rd-image-lightbox {
+    @apply fixed inset-0 flex select-none flex-col bg-black/95 text-white outline-none;
+    z-index: 2147483000;
+  }
+
+  .rd-image-lightbox-stage {
+    @apply relative flex-1 overflow-hidden;
+    cursor: grab;
+    touch-action: none;
+  }
+
+  .rd-image-lightbox[data-dragging="true"] .rd-image-lightbox-stage {
+    cursor: grabbing;
+  }
+
+  /* Laid out at native size, centered; script moves and scales it. */
+  .rd-image-lightbox-image {
+    @apply absolute left-1/2 top-1/2 block max-w-none rounded-none;
+    max-height: none;
+    margin: 0;
+    cursor: inherit;
+    transform-origin: 0 0;
+  }
+
+  .rd-image-lightbox-toolbar {
+    @apply absolute right-3 top-3 flex items-center gap-1 rounded-xl bg-black/60 p-1;
+  }
+
+  .rd-image-lightbox-button {
+    @apply flex h-9 min-w-9 items-center justify-center rounded-lg px-2 text-sm text-white hover:bg-white/15;
+  }
+
+  .rd-image-lightbox-zoom-label {
+    @apply w-14 tabular-nums;
+  }
+
+  .rd-image-lightbox-prev,
+  .rd-image-lightbox-next {
+    @apply absolute top-1/2 h-11 w-11 -translate-y-1/2 rounded-full bg-black/60;
+  }
+
+  .rd-image-lightbox-prev {
+    @apply left-3;
+  }
+
+  .rd-image-lightbox-next {
+    @apply right-3;
+  }
+
+  .rd-image-lightbox-counter {
+    @apply absolute left-3 top-3 rounded-lg bg-black/60 px-3 py-1.5 text-sm tabular-nums;
+  }
+
+  .rd-image-lightbox-caption {
+    @apply absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-6 pb-4 pt-8 text-center text-sm;
+    pointer-events: none;
+  }
+
+  .rd-image-lightbox[data-state="error"] .rd-image-lightbox-stage::after {
+    @apply absolute inset-0 flex items-center justify-center text-sm text-white/70;
+    content: "This image could not be loaded.";
   }
 
   .rd-video-message {
@@ -1076,6 +1146,38 @@ div.document-wide {
 
 .document-wide .review-layout-main {
   max-width: none;
+}
+
+/*
+ * A document with images (and no table) keeps its text in the reading column
+ * but lets images use the whole width: the page container loses its fixed
+ * width, the document column takes all the room the comment rail leaves, the
+ * text stays 46.5rem wide and centered in it, and top-level images are
+ * centered and may be as wide as the column (never past their own size).
+ */
+div.document-media {
+  max-width: none;
+  padding-inline: 2rem;
+}
+
+.document-media .review-layout-main {
+  max-width: none;
+}
+
+@media (min-width: 900px) {
+  .document-media .review-layout-grid {
+    grid-template-columns: minmax(0, 1fr) var(--review-rail-width);
+    justify-content: stretch;
+  }
+}
+
+.document-media .tiptap > :not(img) {
+  max-width: 46.5rem;
+  margin-inline: auto;
+}
+
+.document-media .tiptap > img {
+  margin-inline: auto;
 }
 
 @media (min-width: 900px) {

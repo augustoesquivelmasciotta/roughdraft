@@ -67,7 +67,7 @@ import {
 } from "./tab-protocol";
 import { useChangeHighlight } from "./use-change-highlight";
 import { useReviewLayoutShiftAnimation } from "./useReviewLayoutShiftAnimation";
-import { markdownHasTable } from "./wide-layout";
+import { markdownHasImage, markdownHasTable } from "./wide-layout";
 
 type DiskChangeState = "clean" | "changed" | "conflict" | "paused";
 type ReviewHandoffState =
@@ -647,6 +647,10 @@ export function DocumentWorkspace({
   );
   const documentHasTable = useMemo(
     () => !!documentPage?.content && markdownHasTable(documentPage.content),
+    [documentPage?.content],
+  );
+  const documentHasImages = useMemo(
+    () => !!documentPage?.content && markdownHasImage(documentPage.content),
     [documentPage?.content],
   );
   const documentHeaderRef =
@@ -1462,6 +1466,7 @@ export function DocumentWorkspace({
         className={cn(
           "mx-auto min-h-full max-w-[1080px]",
           documentHasTable && "document-wide",
+          documentHasImages && !documentHasTable && "document-media",
         )}
       >
         {documentPage ? (
