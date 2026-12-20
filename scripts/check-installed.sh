@@ -71,4 +71,15 @@ installed_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1
 [[ "$installed_commit" == "$main_commit" ]] ||
   finish 1 "behind" "The installed roughdraft is ${installed_commit:0:7}, origin/main is ${main_commit:0:7}. Fix: $fix" "$installed_commit" "$main_commit"
 
+# Another `roughdraft` earlier on PATH (an old global npm install under a node
+# version manager, found on 2026-12-20) runs old code and starts a second,
+# unmanaged server next to the installed one.
+expected_bin="$prefix/bin/roughdraft"
+for candidate in $(which -a roughdraft 2>/dev/null | awk '!seen[$0]++'); do
+  real_candidate="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$candidate")"
+  real_expected="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$expected_bin")"
+  [[ "$real_candidate" == "$real_expected" ]] ||
+    finish 1 "shadowed" "Another roughdraft at $candidate ($real_candidate) is on PATH next to $expected_bin. Remove that install." "$installed_commit" "$main_commit"
+done
+
 finish 0 "done" "The installed roughdraft is origin/main (${main_commit:0:7})." "$installed_commit" "$main_commit"

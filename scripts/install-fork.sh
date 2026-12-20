@@ -77,6 +77,27 @@ if "$roughdraft_bin" status >/dev/null 2>&1; then
   "$roughdraft_bin" stop >/dev/null
   (cd "$HOME" && "$roughdraft_bin" start >/dev/null)
 
+  # Between stop and start, any `roughdraft open` or `watch` from another agent
+  # can start its own server, which is then not recorded in server.json (seen
+  # on 2026-12-20). `start` reuses it, so the install would end unmanaged.
+  # Replace it with a managed one.
+  for attempt in 1 2 3; do
+    managed="$("$roughdraft_bin" status --json 2>/dev/null |
+      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).managed===true)}catch{console.log(false)}})')"
+    [[ "$managed" == "true" ]] && break
+    stray_url="$("$roughdraft_bin" status --json 2>/dev/null |
+      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).url??"")}catch{}})')"
+    stray_pid="$(curl -fsS --max-time 3 "$stray_url/api/status" 2>/dev/null |
+      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).pid??"")}catch{}})')"
+    [[ -n "$stray_pid" ]] || break
+    log "An unmanaged server (pid $stray_pid) started during the restart; replacing it (try $attempt)."
+    kill "$stray_pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$stray_pid" 2>/dev/null || break; sleep 0.1; done
+    (cd "$HOME" && "$roughdraft_bin" start >/dev/null)
+  done
+  "$roughdraft_bin" status --json 2>/dev/null | grep -q '"managed": true' ||
+    fail "The server at $server_url is not managed after the restart. Stop it by its pid and run 'roughdraft start'."
+
   # Open tabs keep running the old code until they reload.
   if command -v orca >/dev/null 2>&1 && [[ -n "$server_url" ]]; then
     pages="$(orca tab list --worktree all --json 2>/dev/null |
