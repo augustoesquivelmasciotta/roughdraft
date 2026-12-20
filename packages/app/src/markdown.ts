@@ -9,6 +9,12 @@ import {
   transformOutsideFencedCode,
 } from "./markdown-fences";
 import { isReviewEndmatter, parseReviewEndmatter } from "./review-endmatter";
+import {
+  EMBED_WITH_ALT,
+  EMBED_WITHOUT_ALT,
+  isPlayableVideoTarget,
+  videoFileName,
+} from "./video-targets";
 
 export const rawMarkdownBlockAttribute = "data-markdown-raw-block";
 export const rawMarkdownBlockTypeAttribute = "data-markdown-raw-block-type";
@@ -445,9 +451,29 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
     return `<a href="${escapeHtml(renderedHref)}"${titleAttr}${markdownSrcAttr}${autolinkAttr}${externalAttr}>${text}</a>`;
   };
 
-  renderer.image = ({ href, title, text }) => {
+  renderer.image = function ({ href, title, text, tokens }) {
     const rawHref = href || "";
     const renderedHref = resolveRenderedUrl(rawHref, resolveFileUrl);
+
+    if (isPlayableVideoTarget(rawHref)) {
+      // A video embed becomes its caption: a link whose text is the alt (or
+      // the file name when there is none). The caption is real text, so a
+      // comment can anchor on it, and the player is drawn beside it. It is
+      // written back as `![alt](path)`.
+      const hasAlt = (text || "").trim() !== "";
+      const caption = hasAlt
+        ? this.parser.parseInline(tokens ?? [])
+        : escapeHtml(videoFileName(rawHref));
+      const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+      const embedAttr = ` data-markdown-embed="${
+        hasAlt ? EMBED_WITH_ALT : EMBED_WITHOUT_ALT
+      }" data-testid="video-embed-caption"`;
+      const externalAttr = isExternalUrl(rawHref)
+        ? ' target="_blank" rel="noreferrer noopener"'
+        : "";
+      return `<a href="${escapeHtml(renderedHref)}"${titleAttr} data-markdown-src="${escapeHtml(rawHref)}"${embedAttr}${externalAttr}>${caption}</a>`;
+    }
+
     const alt = text || "";
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
     const markdownSrcAttr = ` data-markdown-src="${escapeHtml(rawHref)}"`;
@@ -615,6 +641,18 @@ export function createTurndownService(): TurndownService {
           : `<${normalizedHref}>`;
       }
 
+      const embed = element.getAttribute("data-markdown-embed");
+      if (embed) {
+        // The caption of a video embed goes back as `![alt](path)`. With no
+        // alt in the source the caption is the file name, written as no alt
+        // while the caption is still exactly that.
+        const unchangedFileName =
+          embed === EMBED_WITHOUT_ALT &&
+          content === videoFileName(href) &&
+          element.textContent === content;
+        return `![${unchangedFileName ? "" : content}](${normalizedHref}${titleMarkdown})`;
+      }
+
       return `[${content}](${normalizedHref}${titleMarkdown})`;
     },
   });
@@ -696,8 +734,101 @@ export function collapseBlankLines(md: string): string {
   );
 }
 
+function embedCaptionLink(node: Node): HTMLAnchorElement | null {
+  if (!(node instanceof HTMLElement)) return null;
+  if (node.matches("a[data-markdown-embed]")) {
+    return node as HTMLAnchorElement;
+  }
+  // A comment highlight wraps the whole link or sits inside it, so a caption
+  // partly under a comment is a link, a highlighted link and another link.
+  if (
+    node.matches("span[data-comment-ids]") &&
+    node.childElementCount === 1 &&
+    node.firstElementChild?.matches("a[data-markdown-embed]")
+  ) {
+    return node.firstElementChild as HTMLAnchorElement;
+  }
+  return null;
+}
+
+/**
+ * Joins the pieces of one video embed's caption back into one link. Marks
+ * split a link where a comment starts or ends, and written as markdown that
+ * would be several embeds (`![Second](x.mp4) {==![scene](x.mp4)==}`), each
+ * with its own player on the next open. The pieces are the consecutive links
+ * to the same file; a comment highlight over one of them stays around its
+ * text, inside the single link, as `![Second {==scene==}{>>...<<}](x.mp4)`.
+ */
+export function mergeVideoEmbedCaptions(html: string): string {
+  if (!html.includes("data-markdown-embed")) return html;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+
+  const parents = new Set<Element | DocumentFragment>();
+  for (const link of template.content.querySelectorAll(
+    "a[data-markdown-embed]",
+  )) {
+    const parent = link.parentElement;
+    if (parent?.matches("span[data-comment-ids]")) {
+      parents.add(parent.parentElement ?? template.content);
+    } else {
+      parents.add(parent ?? template.content);
+    }
+  }
+
+  for (const parent of parents) {
+    let child: ChildNode | null = parent.firstChild;
+    while (child) {
+      const first = embedCaptionLink(child);
+      if (!first) {
+        child = child.nextSibling;
+        continue;
+      }
+      const run: ChildNode[] = [child];
+      let next = child.nextSibling;
+      while (next) {
+        const link = embedCaptionLink(next);
+        if (
+          !link ||
+          link.getAttribute("data-markdown-src") !==
+            first.getAttribute("data-markdown-src") ||
+          link.getAttribute("data-markdown-embed") !==
+            first.getAttribute("data-markdown-embed")
+        ) {
+          break;
+        }
+        run.push(next);
+        next = next.nextSibling;
+      }
+      if (run.length > 1) {
+        const merged = first.cloneNode(false) as HTMLAnchorElement;
+        for (const piece of run) {
+          const link = embedCaptionLink(piece);
+          if (!link) continue;
+          if (piece === link) {
+            merged.append(...Array.from(link.childNodes));
+          } else {
+            // Keep the highlight, with the link's text inside it.
+            const highlight = piece.cloneNode(false);
+            (highlight as HTMLElement).append(...Array.from(link.childNodes));
+            merged.append(highlight);
+          }
+        }
+        parent.insertBefore(merged, run[0] ?? null);
+        for (const piece of run) piece.parentNode?.removeChild(piece);
+        child = merged.nextSibling;
+      } else {
+        child = child.nextSibling;
+      }
+    }
+  }
+  return template.innerHTML;
+}
+
 export function toMarkdown(html: string): string {
-  return normalizeBlockSpacing(`${turndown.turndown(html).trimEnd()}\n`);
+  return normalizeBlockSpacing(
+    `${turndown.turndown(mergeVideoEmbedCaptions(html)).trimEnd()}\n`,
+  );
 }
 
 export function toHtml(markdown: string, options?: MarkdownOptions): string {

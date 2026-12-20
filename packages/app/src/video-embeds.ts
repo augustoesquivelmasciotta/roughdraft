@@ -5,58 +5,28 @@ import type {
 } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { isPlayableVideoTarget } from "./video-targets";
 
 /**
  * Videos in a review document play inline.
  *
- * The document model is not touched: a video stays an ordinary image node
- * (`![](demo.mp4)`) or an ordinary link (`[demo.mp4](demo.mp4)`), so the
- * markdown on disk, the comment anchors and the save path behave exactly as
- * they do for any image or link. The player is a widget decoration next to
- * that node, and the broken `<img>` of the embed form is hidden.
+ * The document holds only text and marks, as for any link: a video link is a
+ * link (`[demo.mp4](demo.mp4)`), and a video embed (`![alt](demo.mp4)`) is
+ * its caption, a link carrying `data-markdown-embed` whose text is the alt
+ * (or the file name). The markdown layer writes both back exactly as they
+ * were, and comments anchor on that text like on any other. The player is a
+ * widget decoration beside the block, so editing the text never rebuilds it.
+ * Videos inside a `<details>` block are in a read-only preview that is not
+ * part of the document, and get their players from `attachVideoPlayers`.
  */
 
-const videoMimeTypes: Record<string, string> = {
-  mp4: "video/mp4",
-  mov: "video/quicktime",
-  webm: "video/webm",
-};
-
-/** Class on an image node whose real content is the player beside it. */
-export const VIDEO_EMBED_SOURCE_CLASS = "rd-video-embed-source";
+/** Class on a player: the widget (or detail-block element) holding a video. */
 export const VIDEO_PLAYER_CLASS = "rd-video-player";
 
-function pathWithoutQueryAndHash(target: string): string {
-  const cut = target.search(/[?#]/);
-  return cut === -1 ? target : target.slice(0, cut);
-}
-
-/** The video MIME type for a path or URL by its extension, or `null`. */
-export function videoMimeTypeForPath(target: string): string | null {
-  const bare = pathWithoutQueryAndHash(target.trim());
-  const extension = /\.([a-z0-9]+)$/i.exec(bare)?.[1]?.toLowerCase();
-  return extension ? (videoMimeTypes[extension] ?? null) : null;
-}
-
-function isHttpUrl(target: string): boolean {
-  return /^https?:\/\//i.test(target);
-}
-
-function hasOtherScheme(target: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:/i.test(target) && !isHttpUrl(target);
-}
-
-/**
- * Whether a markdown target (as written: `folder/demo.mp4`, `./demo.MOV?x=1`,
- * `https://host/a.webm`) is a video the player may load. Other schemes
- * (`file:`, `data:`, `javascript:`) never get a player.
- */
-export function isPlayableVideoTarget(target: string | null | undefined) {
-  if (!target) return false;
-  const trimmed = target.trim();
-  if (trimmed.startsWith("//") || hasOtherScheme(trimmed)) return false;
-  return videoMimeTypeForPath(trimmed) !== null;
-}
+export {
+  isPlayableVideoTarget,
+  videoMimeTypeForPath,
+} from "./video-targets";
 
 export interface VideoPlacement {
   /** Where the widget goes (document position). */
@@ -67,38 +37,21 @@ export interface VideoPlacement {
   markdownSrc: string;
   /** Text to name the player for assistive technology. */
   label: string;
-  /** For the embed form, the image node to hide: its range. */
-  hide?: { from: number; to: number };
+  /** An embed (`![alt](x.mp4)`) puts its player above its caption. */
+  embed: boolean;
 }
 
 /**
- * Finds every video in a document: image nodes (`![](demo.mp4)`) and links
- * (`[demo.mp4](demo.mp4)`) whose target ends in a video extension. A link's
- * player goes right after the block that holds it, so the link text stays
- * readable above it as the caption.
+ * Finds every video in a document: links whose target ends in a video
+ * extension, and video embeds, which the markdown layer turns into a link
+ * too (`data-markdown-embed`, the caption). A link's player goes right after
+ * the block that holds it, so the link text stays readable above it; an
+ * embed's player goes right before its block, so the caption sits under it.
  */
 export function findVideoPlacements(doc: ProseMirrorNode): VideoPlacement[] {
   const placements: VideoPlacement[] = [];
 
   doc.descendants((node, pos) => {
-    if (node.type.name === "image") {
-      const src = typeof node.attrs.src === "string" ? node.attrs.src : "";
-      const written =
-        typeof node.attrs.dataMarkdownSrc === "string"
-          ? node.attrs.dataMarkdownSrc
-          : src;
-      if (src && isPlayableVideoTarget(written)) {
-        placements.push({
-          pos,
-          src,
-          markdownSrc: written,
-          label: String(node.attrs.alt || written),
-          hide: { from: pos, to: pos + node.nodeSize },
-        });
-      }
-      return false;
-    }
-
     if (!node.isTextblock) return true;
 
     // Adjacent text nodes under one link mark (formatting splits a link into
@@ -117,11 +70,13 @@ export function findVideoPlacements(doc: ProseMirrorNode): VideoPlacement[] {
           ? link.attrs.dataMarkdownSrc
           : href;
       if (!href || !isPlayableVideoTarget(written)) return;
+      const embed = Boolean(link.attrs.dataMarkdownEmbed);
       placements.push({
-        pos: pos + node.nodeSize,
+        pos: embed ? pos : pos + node.nodeSize,
         src: href,
         markdownSrc: written,
         label: child.text || written,
+        embed,
       });
     });
     return false;
@@ -130,10 +85,68 @@ export function findVideoPlacements(doc: ProseMirrorNode): VideoPlacement[] {
   return placements;
 }
 
-function createPlayer(placement: VideoPlacement): HTMLElement {
+/** The first frame is shown without playing: a media fragment seeks to it. */
+function withFirstFrame(src: string): string {
+  return src.includes("#") ? src : `${src}#t=0.001`;
+}
+
+function showMessage(
+  wrapper: HTMLElement,
+  video: HTMLVideoElement,
+  placement: Pick<VideoPlacement, "src" | "markdownSrc">,
+  kind: "missing" | "unsupported",
+) {
+  if (wrapper.dataset.state === "error") return;
+  wrapper.dataset.state = "error";
+  video.pause();
+
+  const message = document.createElement("div");
+  message.className = "rd-video-message";
+  message.dataset.testid = "video-player-message";
+  message.dataset.kind = kind;
+  message.setAttribute("role", "status");
+
+  const link = document.createElement("a");
+  link.href = placement.src;
+  link.target = "_blank";
+  link.rel = "noreferrer noopener";
+  link.textContent = placement.markdownSrc;
+  link.dataset.testid = "video-player-message-link";
+
+  if (kind === "missing") {
+    message.append("Video not found: ", link);
+  } else {
+    message.append("This browser can't play this video. Open the file: ", link);
+  }
+  video.replaceWith(message);
+}
+
+/**
+ * Tells a missing file from one the browser cannot decode. The media element
+ * reports both as the same error, so the file is asked for directly.
+ */
+async function isMissing(src: string): Promise<boolean> {
+  try {
+    const response = await fetch(src, { headers: { Range: "bytes=0-0" } });
+    return response.status === 404 || response.status === 410;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A native `<video controls>` player. It keeps a 16:9 box until the
+ * metadata is known (no jump), shows the first frame, and turns a missing
+ * file or an undecodable one (HEVC in a browser without it, a track the
+ * browser skips) into a message with the link to the file.
+ */
+export function createVideoPlayer(
+  placement: Pick<VideoPlacement, "src" | "markdownSrc" | "label">,
+): HTMLElement {
   const wrapper = document.createElement("div");
   wrapper.className = VIDEO_PLAYER_CLASS;
   wrapper.dataset.testid = "video-player";
+  wrapper.dataset.state = "loading";
   wrapper.contentEditable = "false";
   wrapper.dataset.videoSrc = placement.markdownSrc;
 
@@ -143,7 +156,28 @@ function createPlayer(placement: VideoPlacement): HTMLElement {
   video.preload = "metadata";
   video.playsInline = true;
   video.setAttribute("aria-label", placement.label);
-  video.src = placement.src;
+
+  video.addEventListener("loadedmetadata", () => {
+    // A file that opens but has no picture the browser can decode would show
+    // a black box.
+    if (video.videoWidth === 0 || video.videoHeight === 0) {
+      showMessage(wrapper, video, placement, "unsupported");
+      return;
+    }
+    wrapper.dataset.state = "ready";
+  });
+  video.addEventListener("error", () => {
+    void isMissing(placement.src).then((missing) =>
+      showMessage(
+        wrapper,
+        video,
+        placement,
+        missing ? "missing" : "unsupported",
+      ),
+    );
+  });
+
+  video.src = withFirstFrame(placement.src);
   wrapper.append(video);
   return wrapper;
 }
@@ -155,24 +189,17 @@ function buildDecorations(doc: ProseMirrorNode): DecorationSet {
   for (const placement of findVideoPlacements(doc)) {
     // The key lets ProseMirror keep the same player element when the document
     // changes elsewhere, so a video keeps playing while someone types.
-    const count = occurrences.get(placement.src) ?? 0;
-    occurrences.set(placement.src, count + 1);
+    const occurrenceKey = `${placement.embed}:${placement.src}`;
+    const count = occurrences.get(occurrenceKey) ?? 0;
+    occurrences.set(occurrenceKey, count + 1);
     decorations.push(
-      Decoration.widget(placement.pos, () => createPlayer(placement), {
-        key: `video:${placement.src}:${count}`,
+      Decoration.widget(placement.pos, () => createVideoPlayer(placement), {
+        key: `video:${placement.embed ? "embed" : "link"}:${placement.src}:${count}`,
         side: -1,
         ignoreSelection: true,
         stopEvent: () => true,
       }),
     );
-    if (placement.hide) {
-      decorations.push(
-        Decoration.node(placement.hide.from, placement.hide.to, {
-          class: VIDEO_EMBED_SOURCE_CLASS,
-          "data-testid": "video-embed-source",
-        }),
-      );
-    }
   }
 
   return DecorationSet.create(doc, decorations);
@@ -199,3 +226,38 @@ export const VideoEmbeds = Extension.create({
     ];
   },
 });
+
+const BLOCK_SELECTOR = "p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, div";
+
+/**
+ * Puts players into rendered HTML that is not part of the editor document
+ * (the preview of a `<details>` block): after the block holding each video
+ * link, or before it for an embed, the same as in the document.
+ */
+export function attachVideoPlayers(root: HTMLElement): void {
+  for (const link of root.querySelectorAll<HTMLAnchorElement>(
+    "a[data-markdown-src]",
+  )) {
+    const written = link.getAttribute("data-markdown-src") ?? "";
+    const src = link.getAttribute("href") ?? "";
+    if (!src || !isPlayableVideoTarget(written)) continue;
+    const embed = link.hasAttribute("data-markdown-embed");
+    const block = link.closest(BLOCK_SELECTOR);
+    const player = createVideoPlayer({
+      src,
+      markdownSrc: written,
+      label: link.textContent || written,
+    });
+    if (!block || !root.contains(block) || block === root) {
+      link.after(player);
+    } else if (/^(LI|TD|TH)$/.test(block.tagName)) {
+      // Inside the item or cell, not as a stray child of the list or row.
+      if (embed) block.prepend(player);
+      else block.append(player);
+    } else if (embed) {
+      block.before(player);
+    } else {
+      block.after(player);
+    }
+  }
+}

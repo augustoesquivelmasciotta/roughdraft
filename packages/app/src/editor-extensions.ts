@@ -34,7 +34,7 @@ import {
   rawMarkdownBlockTypeAttribute,
   toHtml,
 } from "./markdown";
-import { VideoEmbeds } from "./video-embeds";
+import { attachVideoPlayers, VideoEmbeds } from "./video-embeds";
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
@@ -883,6 +883,19 @@ const MarkdownLink = Link.extend({
             ? { "data-markdown-autolink": attributes.dataMarkdownAutolink }
             : {},
       },
+      // Set on the caption of a video embed (`![alt](x.mp4)`): the text is
+      // the alt, and the markdown layer writes it back as an embed.
+      dataMarkdownEmbed: {
+        default: null,
+        parseHTML: (element) => element.getAttribute("data-markdown-embed"),
+        renderHTML: (attributes) =>
+          attributes.dataMarkdownEmbed
+            ? {
+                "data-markdown-embed": attributes.dataMarkdownEmbed,
+                "data-testid": "video-embed-caption",
+              }
+            : {},
+      },
     };
   },
 });
@@ -994,6 +1007,7 @@ function renderRawMarkdownPreview(
   dom: HTMLElement,
   encoded: string,
   blockType: string,
+  resolveFileUrl?: (path: string) => string | null,
 ) {
   const markdown = decodeRawMarkdownBlock(encoded);
   dom.setAttribute(rawMarkdownBlockAttribute, encoded);
@@ -1008,7 +1022,7 @@ function renderRawMarkdownPreview(
 
   let html: string;
   try {
-    html = DOMPurify.sanitize(toHtml(markdown));
+    html = DOMPurify.sanitize(toHtml(markdown, { resolveFileUrl }));
   } catch (error) {
     console.error("Failed to render a raw markdown block:", error);
     renderUnrenderedBlockPlaceholder(dom, blockType);
@@ -1028,6 +1042,7 @@ function renderRawMarkdownPreview(
     link.setAttribute("target", "_blank");
     link.setAttribute("rel", "noreferrer noopener");
   }
+  attachVideoPlayers(dom);
 }
 
 /**
@@ -1066,13 +1081,20 @@ function renderDeletionRefusedNote(dom: HTMLElement, blockType: string) {
   dom.append(note);
 }
 
-const RawMarkdownBlock = Node.create({
+const RawMarkdownBlock = Node.create<{
+  resolveFileUrl?: (path: string) => string | null;
+}>({
   name: "rawMarkdownBlock",
   group: "block",
   atom: true,
   selectable: true,
 
+  addOptions() {
+    return { resolveFileUrl: undefined };
+  },
+
   addNodeView() {
+    const { resolveFileUrl } = this.options;
     return ({ node }) => {
       const dom = document.createElement("div");
       dom.contentEditable = "false";
@@ -1080,7 +1102,12 @@ const RawMarkdownBlock = Node.create({
       let currentMarkdown = String(node.attrs.rawMarkdown ?? "");
       let currentType = String(node.attrs.blockType ?? "block");
       let currentRefused = false;
-      renderRawMarkdownPreview(dom, currentMarkdown, currentType);
+      renderRawMarkdownPreview(
+        dom,
+        currentMarkdown,
+        currentType,
+        resolveFileUrl,
+      );
 
       return {
         dom,
@@ -1097,7 +1124,12 @@ const RawMarkdownBlock = Node.create({
             currentMarkdown = nextMarkdown;
             currentType = nextType;
             currentRefused = nextRefused;
-            renderRawMarkdownPreview(dom, nextMarkdown, nextType);
+            renderRawMarkdownPreview(
+              dom,
+              nextMarkdown,
+              nextType,
+              resolveFileUrl,
+            );
             if (nextRefused) renderDeletionRefusedNote(dom, nextType);
           }
           return true;
@@ -1297,7 +1329,19 @@ const RawMarkdownBlockGuard = Extension.create({
   },
 });
 
-export function createEditorExtensions(placeholder: string) {
+export interface EditorExtensionOptions {
+  /**
+   * Turns a path written in the markdown into the URL the browser loads. The
+   * read-only preview of a `<details>` block needs it for its images and
+   * videos; the rest of the document gets resolved HTML from the parser.
+   */
+  resolveFileUrl?: (path: string) => string | null;
+}
+
+export function createEditorExtensions(
+  placeholder: string,
+  options: EditorExtensionOptions = {},
+) {
   return [
     StarterKit.configure({
       heading: {
@@ -1328,7 +1372,7 @@ export function createEditorExtensions(placeholder: string) {
     }),
     CommentRef,
     CriticChange,
-    RawMarkdownBlock,
+    RawMarkdownBlock.configure({ resolveFileUrl: options.resolveFileUrl }),
     RawMarkdownBlockGuard,
     MarkdownCodeBlock,
     CommentHighlight,

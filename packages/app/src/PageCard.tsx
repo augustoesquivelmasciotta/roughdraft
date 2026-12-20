@@ -994,7 +994,9 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
 
   const editor = useEditor(
     {
-      extensions: createEditorExtensions("Start writing..."),
+      extensions: createEditorExtensions("Start writing...", {
+        resolveFileUrl,
+      }),
       content: parsedContent.doc,
       immediatelyRender: false,
       shouldRerenderOnTransaction: false,

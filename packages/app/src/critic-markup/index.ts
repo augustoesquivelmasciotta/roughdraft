@@ -35,6 +35,7 @@ import {
   decodeRawMarkdownPlaceholders,
   type MarkdownOptions,
   markedTokenizer,
+  mergeVideoEmbedCaptions,
   normalizeBlockSpacing,
   prependYamlFrontmatter,
   protectRichTextRoundTripMarkdown,
@@ -2136,7 +2137,9 @@ export function editorStateToCriticMarkdown(
         ),
         schema,
       );
-      return collapseBlankLines(service.turndown(html)).trim();
+      return collapseBlankLines(
+        service.turndown(mergeVideoEmbedCaptions(html)),
+      ).trim();
     } finally {
       contextRef.current = previous;
     }
@@ -2182,7 +2185,9 @@ export function editorStateToCriticMarkdown(
       ProseMirrorNode.fromJSON(schema, padWhitespaceChangeText(doc)).content,
       schema,
     );
-    body = normalizeBlockSpacing(`${service.turndown(html).trimEnd()}\n`);
+    body = normalizeBlockSpacing(
+      `${service.turndown(mergeVideoEmbedCaptions(html)).trimEnd()}\n`,
+    );
   }
 
   const suggestionEntries = new Map<string, EndmatterEntry>();

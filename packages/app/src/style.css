@@ -604,24 +604,30 @@
     @apply my-4 block h-auto max-w-full rounded-2xl;
   }
 
-  /* A video embed: the player is a widget beside the image node, which stays
-     in the document (and in the markdown) but is not shown. */
-  .tiptap .rd-video-embed-source {
-    display: none;
-  }
-
-  .tiptap .rd-video-player {
+  /* A video player: a widget beside the block that holds the video's link or
+     caption (also inside the read-only preview of a <details> block). It never
+     grows past the content column and keeps the video's own aspect ratio. */
+  .rd-video-player {
     @apply my-4 block max-w-full;
   }
 
-  .tiptap .rd-video-player video {
+  .rd-video-player video {
     @apply block h-auto max-w-full rounded-2xl bg-black;
   }
 
-  .tiptap
-    .rd-video-player:has(+ .rd-video-embed-source.ProseMirror-selectednode)
-    video {
-    @apply outline-2 outline-sky-500;
+  /* Until the metadata is known the box is 16:9, so the page does not jump
+     when the real size arrives. */
+  .rd-video-player[data-state="loading"] video {
+    @apply w-full;
+    aspect-ratio: 16 / 9;
+  }
+
+  .rd-video-message {
+    @apply rounded-2xl border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground;
+  }
+
+  .rd-video-message a {
+    @apply break-all underline;
   }
 
   .tiptap .tableWrapper {
