@@ -604,6 +604,26 @@
     @apply my-4 block h-auto max-w-full rounded-2xl;
   }
 
+  /* A video embed: the player is a widget beside the image node, which stays
+     in the document (and in the markdown) but is not shown. */
+  .tiptap .rd-video-embed-source {
+    display: none;
+  }
+
+  .tiptap .rd-video-player {
+    @apply my-4 block max-w-full;
+  }
+
+  .tiptap .rd-video-player video {
+    @apply block h-auto max-w-full rounded-2xl bg-black;
+  }
+
+  .tiptap
+    .rd-video-player:has(+ .rd-video-embed-source.ProseMirror-selectednode)
+    video {
+    @apply outline-2 outline-sky-500;
+  }
+
   .tiptap .tableWrapper {
     @apply my-4 overflow-x-auto rounded-2xl;
   }

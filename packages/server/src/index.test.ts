@@ -1291,6 +1291,61 @@ describe("createApp", () => {
     expect(response.text).toBe("dot asset\n");
   });
 
+  it.each([
+    ["demo.mp4", "video/mp4"],
+    ["demo.MOV", "video/quicktime"],
+    ["demo.webm", "video/webm"],
+  ])("serves %s as %s and answers Range requests so a player can seek", async (name, contentType) => {
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+    fs.mkdirSync(path.join(projectDir, "clips"), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, "clips", name), bytes);
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+    const query = { projectPath: projectDir, path: `clips/${name}` };
+
+    const whole = await request(app).get("/api/files").query(query);
+    expect(whole.status).toBe(200);
+    expect(whole.headers["content-type"]).toContain(contentType);
+    expect(whole.headers["accept-ranges"]).toBe("bytes");
+
+    const part = await request(app)
+      .get("/api/files")
+      .query(query)
+      .set("Range", "bytes=10-19")
+      .buffer(true)
+      .parse((res, done) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => done(null, Buffer.concat(chunks)));
+      });
+    expect(part.status).toBe(206);
+    expect(part.headers["content-range"]).toBe("bytes 10-19/256");
+    expect(part.headers["content-length"]).toBe("10");
+    expect(part.headers["content-type"]).toContain(contentType);
+    expect(Buffer.from(part.body).equals(bytes.subarray(10, 20))).toBe(true);
+
+    const tail = await request(app)
+      .get("/api/files")
+      .query(query)
+      .set("Range", "bytes=250-");
+    expect(tail.status).toBe(206);
+    expect(tail.headers["content-range"]).toBe("bytes 250-255/256");
+
+    const outside = await request(app)
+      .get("/api/files")
+      .query(query)
+      .set("Range", "bytes=900-999");
+    expect(outside.status).toBe(416);
+  });
+
+  it("answers 404 for a video that is missing", async () => {
+    const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+    const response = await request(app)
+      .get("/api/files")
+      .query({ projectPath: projectDir, path: "clips/gone.mp4" });
+    expect(response.status).toBe(404);
+  });
+
   it("serves local files and stores uploaded assets inside the project", async () => {
     fs.writeFileSync(path.join(projectDir, "image.txt"), "asset text\n");
 

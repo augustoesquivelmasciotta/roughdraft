@@ -34,6 +34,7 @@ import {
   rawMarkdownBlockTypeAttribute,
   toHtml,
 } from "./markdown";
+import { VideoEmbeds } from "./video-embeds";
 
 declare module "@tiptap/core" {
   interface Commands<ReturnType> {
@@ -1338,5 +1339,6 @@ export function createEditorExtensions(placeholder: string) {
       allowBase64: true,
       inline: false,
     }),
+    VideoEmbeds,
   ];
 }
