@@ -40,7 +40,13 @@ npm i -g roughdraft
 roughdraft start
 ```
 
-`roughdraft start` runs Roughdraft in the background, reuses or chooses a free localhost port, writes server state to `~/.roughdraft/server.json`, prints the active URL, and exits while the server keeps running.
+`roughdraft start` runs Roughdraft in the background, writes server state to `~/.roughdraft/server.json`, prints the active URL, and exits while the server keeps running.
+
+### One server
+
+There is one Roughdraft server, and every command reuses it, whatever directory it runs from. Before starting anything, a command checks the server named in `server.json` and then looks for any Roughdraft server of the same install on the ports from `ROUGHDRAFT_PORT` (default 7373) through the next 26 (7373 to 7399); it starts a new one only when none answers. A server that is slow to answer (busy with many watchers) counts as running: the command asks again, and if the server stays silent it exits with an error and does not start a second one. `server.json` is never rewritten while the server it names is alive, and commands that start together share a lock (`server.json.lock`) so only one of them starts the server. The server is not tied to a project directory: each request names the file's directory, so it opens any file you can read.
+
+When several servers do exist (one started by an older version, say), `watch`, `open`, `changes`, `mode` and `tabs add` use the one that has the document open in a tab, and the managed one when none does. `--state-file` and `--state-dir` (or `ROUGHDRAFT_STATE_FILE` and `ROUGHDRAFT_STATE_DIR`) are an explicit choice of server and skip that lookup. `reply` and `unanswered` read and write the Markdown file directly and use no server.
 
 Open a specific markdown file:
 
@@ -99,7 +105,7 @@ Agents can watch that handoff directly:
 roughdraft open ./path/to/my-essay/draft.md --json
 ```
 
-`roughdraft open` starts or reuses the local server, opens the document, registers a fresh watcher, blocks until the next `review.completed` event, then prints event JSON with the document path, file version, feedback counts, and any optional `overallComment` you submit at handoff. By default there is no watch timeout; pass `--timeout <seconds>` when you want one. Use `--no-watch` when you only want to open the document and return immediately. Pass `--label "<session name>"` to name the session that opened the document: the header shows the document's path and `Opened by <session name>`, and `roughdraft status` lists the label. A second `open` of a document that a tab already shows reuses that tab in place (each document has its own tab, in Orca and in the browser); when the tab was opened by another session, the CLI warns on stderr and the tab shows a notice instead of reloading. Add `--loop` to also learn whether the round ended the review: the output carries `done` and `doneReason` (`overall-comment` when the overall comment is just "done", "lgtm", "listo" or the like; `threads-cleared` when no thread is left open; otherwise null), and the same two fields go into the `<name>-status.json` file written next to the document. If the server restarts mid-round (`roughdraft stop` and `start`, an upgrade), the waiting command reconnects within seconds and the tab keeps its document and its **I'm done** button, with a notice under the button while no agent is connected; an edit that failed to save while the server was away is saved once it answers. If the server does not come back within `ROUGHDRAFT_WATCH_RECONNECT_SECONDS` (default 120), the command exits 1 with `disconnected: true`. If no watcher is active when you click **Done Reviewing**, Roughdraft shows a fallback prompt you can copy into the agent. Overall comments are written to Markdown as document-level YAML endmatter comments before the handoff event is emitted, so Markdown remains the durable source of truth.
+`roughdraft open` starts or reuses the local server, opens the document, registers a fresh watcher, blocks until the next `review.completed` event, then prints event JSON with the document path, file version, feedback counts, and any optional `overallComment` you submit at handoff. By default there is no watch timeout; pass `--timeout <seconds>` when you want one. Use `--no-watch` when you only want to open the document and return immediately. Pass `--label "<session name>"` to name the session that opened the document: the header shows the document's path and `Opened by <session name>`, and `roughdraft status` lists the label. A second `open` of a document that a tab already shows reuses that tab in place (each document has its own tab, in Orca and in the browser); when the tab was opened by another session, the CLI warns on stderr and the tab shows a notice instead of reloading. Add `--loop` to also learn whether the round ended the review: the output carries `done` and `doneReason` (`overall-comment` when the overall comment is just "done", "lgtm", "listo" or the like; `threads-cleared` when no thread is left open; otherwise null), and the same two fields go into the `<name>-status.json` file written next to the document. If the server dies or restarts mid-round (`roughdraft stop` and `start`, an upgrade), or `server.json` starts naming another server, the waiting command exits 1 at once with a line on stderr (`roughdraft watch: server on port 7373 went away; restart watch`, `... restarted ...` or `roughdraft watch: server.json changed (...)`) and, with `--json`, a `disconnected: true` object that carries the same text in `error`. A restarted server does not know who was watching, so an agent has to run the command again; the tab keeps its document and its **I'm done** button, and an edit that failed to save while the server was away is saved once it answers. `--timeout` always ends the command, including when the server accepts the request and never answers. Set `ROUGHDRAFT_WATCH_RECONNECT_SECONDS` to a number of seconds to make the command wait that long for a restarted server and carry on instead; it then exits 1 with `disconnected: true` only after that time. If no watcher is active when you click **Done Reviewing**, Roughdraft shows a fallback prompt you can copy into the agent. Overall comments are written to Markdown as document-level YAML endmatter comments before the handoff event is emitted, so Markdown remains the durable source of truth.
 
 Experimental MCP clients can start the stdio server with:
 
@@ -191,6 +197,8 @@ start              Start or reuse the background server
 status [<path>]    Show server status, or a document's open threads
 stop               Stop the managed background server
 watch <path>       Wait for a Done Reviewing event
+reply <path>       Reply to a comment in a document
+unanswered [path]  List reviewer comments no agent has answered
 mcp                Start the experimental stdio MCP server
 doctor [path]      Diagnose setup or validate Markdown
 help agent         Print the agent setup prompt
@@ -223,6 +231,8 @@ roughdraft status ./draft.md
 roughdraft status ./draft.md --json
 roughdraft stop --all
 roughdraft watch ./draft.md --json
+roughdraft unanswered ./revisiones
+roughdraft unanswered ./revisiones ./notes.md --older-than 60 --json
 roughdraft doctor --json
 roughdraft doctor ./draft.md
 roughdraft doctor ./draft.md --json
@@ -253,7 +263,27 @@ ROUGHDRAFT_STATE_FILE
 
 ROUGHDRAFT_STATE_DIR
   Directory containing server.json.
+
+ROUGHDRAFT_WATCH_RECONNECT_SECONDS
+  Seconds a watch waits for a server that went away or restarted. Unset
+  (the default), a watch whose server goes away ends at once with an error.
+
+ROUGHDRAFT_WATCH_MONITOR_MS
+  How often, in milliseconds, a watch checks that server.json still names its
+  server (default 1000).
 ```
+
+### `roughdraft unanswered`
+
+```text
+roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]
+```
+
+Lists the comments a reviewer wrote that no agent has answered, so an agent that missed a round can find them. It reads the `.md` files straight from disk: no server is started or needed, and nothing is watched. A directory is scanned recursively for `*.md` (hidden directories and `node_modules` are skipped); with no argument it scans the current directory.
+
+A comment or reply counts as unanswered when its author is anyone other than the agent (`by: AI`), its thread is not resolved, and no agent reply follows it in the thread. A reply to a later reply counts: with `c1` (reviewer), `c2` (agent, `re: c1`) and `c3` (reviewer, `re: c2`), only `c3` is listed. "Follows" is judged by the `at:` times, and by the order in the file when a time is missing. Suggestions are not comments and are not listed.
+
+Each line gives the document, the comment id, its age and the text it is anchored to. With `--json` the output is an array of `{ path, id, kind, author, at, ageMinutes, anchor, text }` (`ageMinutes` is `null` when the comment has no `at:`). `--older-than <minutes>` keeps only comments at least that old. The exit code is always `0`, also when nothing is unanswered or a path is missing (a missing path is reported on stderr).
 
 Development-only environment variables:
 

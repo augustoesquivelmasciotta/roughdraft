@@ -2027,8 +2027,17 @@ describe("cli", () => {
       expect(test.errors.join("\n")).toContain("stopped during the review");
     });
 
-    it("completes the blocking open when the server restarts on the same port mid-round", async () => {
-      const test = createTestDependencies();
+    it("completes the blocking open when the server restarts on the same port mid-round, with a reconnect window", async () => {
+      const base = createTestDependencies();
+      // The default is to end at once (see "ends the watch with an error when
+      // the server restarts"); the window is an opt-in.
+      const test = {
+        ...base,
+        deps: {
+          ...base.deps,
+          env: { ...base.deps.env, ROUGHDRAFT_WATCH_RECONNECT_SECONDS: "120" },
+        },
+      };
       const documentPath = path.join(projectDir, "draft.md");
       fs.writeFileSync(documentPath, OPEN_THREAD_DRAFT);
       fs.writeFileSync(path.join(projectDir, "earlier.md"), "# Earlier\n");
@@ -3647,6 +3656,411 @@ describe("cli", () => {
       expect(test.logs).toContain(`Review completed for ${a}.`);
       expect(test.logs).toContain(`Review completed for ${b}.`);
       expect(test.logs.at(-1)).toBe("All 2 reviews completed.");
+    });
+  });
+
+  describe("one server for every file", () => {
+    let elsewhere: string;
+
+    beforeEach(() => {
+      elsewhere = path.join(tempDir, "elsewhere");
+      fs.mkdirSync(elsewhere, { recursive: true });
+    });
+
+    /** A tab polling for `documentPath` makes the server list it as open. */
+    async function openInTab(port: number, documentPath: string) {
+      const url = new URL(`http://127.0.0.1:${port}/api/open-requests/poll`);
+      url.searchParams.set("clientId", `tab-${port}`);
+      url.searchParams.set("path", documentPath);
+      expect((await fetch(url)).status).toBe(200);
+    }
+
+    async function waitForWatcherOn(port: number, documentPath: string) {
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        const query = new URLSearchParams({
+          projectPath: path.dirname(documentPath),
+          path: path.basename(documentPath),
+        });
+        const response = await fetch(
+          `http://127.0.0.1:${port}/api/review-events/status?${query}`,
+        );
+        const payload = (await response.json()) as { watching: boolean };
+        if (payload.watching) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`No watcher reached the server on port ${port}.`);
+    }
+
+    function slowStatus(
+      deps: ReturnType<typeof createTestDependencies>["deps"],
+      port: number,
+      slowCalls: number,
+    ) {
+      let remaining = slowCalls;
+      return {
+        ...deps,
+        fetchImpl: ((
+          input: Parameters<typeof fetch>[0],
+          init?: RequestInit,
+        ) => {
+          const url =
+            input instanceof URL
+              ? input
+              : new URL(
+                  typeof input === "string" ? input : (input as Request).url,
+                );
+          if (
+            url.pathname === "/api/status" &&
+            url.port === String(port) &&
+            remaining > 0
+          ) {
+            remaining -= 1;
+            return Promise.reject(
+              Object.assign(new Error("The operation timed out."), {
+                name: "TimeoutError",
+              }),
+            );
+          }
+          return deps.fetchImpl(input, init);
+        }) as typeof fetch,
+      };
+    }
+
+    it("start from another directory reuses the same server and leaves server.json alone", async () => {
+      const test = createTestDependencies();
+      const first = await ensureServerRunning(test.deps, { projectDir });
+      const stateFile = getServerStateFilePath(test.deps.env);
+      const before = fs.readFileSync(stateFile, "utf8");
+
+      const second = await ensureServerRunning(
+        { ...test.deps, cwd: elsewhere },
+        { projectDir: elsewhere },
+      );
+      const exitCode = await runCli(["start", "--json"], {
+        ...test.deps,
+        cwd: elsewhere,
+      });
+
+      expect(exitCode).toBe(0);
+      expect(second.reused).toBe(true);
+      expect(second.server.pid).toBe(first.server.pid);
+      expect(second.server.port).toBe(first.server.port);
+      expect(test.getSpawnCount()).toBe(1);
+      expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
+    });
+
+    it("starts one server when several commands start at once", async () => {
+      const test = createTestDependencies();
+
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, index) =>
+          ensureServerRunning(
+            { ...test.deps, cwd: elsewhere },
+            { projectDir: index % 2 === 0 ? projectDir : elsewhere },
+          ),
+        ),
+      );
+
+      expect(test.getSpawnCount()).toBe(1);
+      expect(new Set(results.map((result) => result.server.port)).size).toBe(1);
+      expect(
+        fs.existsSync(`${getServerStateFilePath(test.deps.env)}.lock`),
+      ).toBe(false);
+    });
+
+    it("finds a running server that server.json does not name instead of starting another", async () => {
+      const test = createTestDependencies();
+      const first = await ensureServerRunning(test.deps, { projectDir });
+      const stateFile = getServerStateFilePath(test.deps.env);
+      fs.rmSync(stateFile);
+
+      const second = await ensureServerRunning(test.deps, {
+        projectDir: elsewhere,
+      });
+
+      expect(test.getSpawnCount()).toBe(1);
+      expect(second.reused).toBe(true);
+      expect(second.server.port).toBe(first.server.port);
+      expect(fs.existsSync(stateFile)).toBe(false);
+    });
+
+    it("finds a server on a later discovery port when the recorded one is gone", async () => {
+      const test = createTestDependencies();
+      const first = await ensureServerRunning(test.deps, { projectDir });
+      // A second server on the next free port, never recorded.
+      const laterPort = await test.deps.findAvailablePortImpl(
+        first.server.port + 1,
+      );
+      await test.deps.spawnServerProcess({ port: laterPort, projectDir });
+      await test.deps.stopProcess(first.server.pid as number);
+      fs.rmSync(getServerStateFilePath(test.deps.env));
+
+      const found = await ensureServerRunning(test.deps, { projectDir });
+
+      expect(found.reused).toBe(true);
+      expect(found.server.port).toBe(laterPort);
+      expect(test.getSpawnCount()).toBe(2);
+    });
+
+    it("treats a slow status answer as alive: no second server, server.json kept", async () => {
+      const test = createTestDependencies();
+      const first = await ensureServerRunning(test.deps, { projectDir });
+      const stateFile = getServerStateFilePath(test.deps.env);
+      const before = fs.readFileSync(stateFile, "utf8");
+
+      // The first status attempt times out on every host; the next one works.
+      const busy = slowStatus(test.deps, first.server.port, 3);
+      const second = await ensureServerRunning(busy, { projectDir });
+
+      expect(second.reused).toBe(true);
+      expect(second.server.pid).toBe(first.server.pid);
+      expect(test.getSpawnCount()).toBe(1);
+      expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
+    });
+
+    it("refuses to start a second server next to one that stays silent", async () => {
+      const test = createTestDependencies();
+      const first = await ensureServerRunning(test.deps, { projectDir });
+      const stateFile = getServerStateFilePath(test.deps.env);
+      const before = fs.readFileSync(stateFile, "utf8");
+
+      const silent = slowStatus(
+        test.deps,
+        first.server.port,
+        Number.POSITIVE_INFINITY,
+      );
+
+      await expect(ensureServerRunning(silent, { projectDir })).rejects.toThrow(
+        /not answering. Not starting a second one/,
+      );
+      expect(test.getSpawnCount()).toBe(1);
+      expect(fs.readFileSync(stateFile, "utf8")).toBe(before);
+    });
+
+    it("watch on a file open in server A hears comments made on A while server.json names B", async () => {
+      const base = createTestDependencies();
+      // Without --state-dir or --state-file the state file is ~/.roughdraft/
+      // server.json: point the home at the test directory.
+      const home = path.join(tempDir, "home");
+      const previousHome = process.env.HOME;
+      process.env.HOME = home;
+      try {
+        const { ROUGHDRAFT_STATE_DIR: _unused, ...envWithoutStateDir } =
+          base.deps.env;
+        const deps = { ...base.deps, env: envWithoutStateDir };
+        const documentPath = path.join(projectDir, "draft.md");
+        fs.writeFileSync(documentPath, COMMENT_DOCUMENT);
+
+        // B is the managed server (the one server.json names). A is a second,
+        // unrecorded server that holds the document in a tab.
+        const managed = await ensureServerRunning(deps, { projectDir });
+        const otherPort = await deps.findAvailablePortImpl(
+          managed.server.port + 1,
+        );
+        await deps.spawnServerProcess({ port: otherPort, projectDir });
+        await openInTab(otherPort, documentPath);
+        const stateFile = path.join(home, ".roughdraft", "server.json");
+        const stateBefore = fs.readFileSync(stateFile, "utf8");
+
+        const watching = runCli(
+          [
+            "watch",
+            documentPath,
+            "--comments",
+            "--json",
+            "--timeout",
+            "10",
+            "--batch-window",
+            "0",
+          ],
+          deps,
+        );
+        await waitForWatcherOn(otherPort, documentPath);
+
+        const saved = await fetch(
+          `http://localhost:${otherPort}/api/markdown-file?${new URLSearchParams(
+            { projectPath: projectDir, path: "draft.md" },
+          )}`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              content: COMMENT_DOCUMENT.replace(
+                "here.",
+                "here and {==more==}{>>Cut this<<}{#c2}.",
+              ).replace(
+                '    at: "2026-11-28T10:00:00.000Z"\n',
+                '    at: "2026-11-28T10:00:00.000Z"\n  c2:\n    by: user\n    at: "2026-11-28T10:05:00.000Z"\n',
+              ),
+            }),
+          },
+        );
+        expect(saved.status).toBe(200);
+
+        expect(await watching).toBe(0);
+        expect(JSON.parse(base.logs[0] ?? "{}")).toMatchObject({
+          type: "comment.added",
+          id: "c2",
+          text: "Cut this",
+        });
+        // The recorded server is not the one watched, and stays as it was.
+        expect(fs.readFileSync(stateFile, "utf8")).toBe(stateBefore);
+        expect(base.getSpawnCount()).toBe(2);
+      } finally {
+        if (previousHome === undefined) delete process.env.HOME;
+        else process.env.HOME = previousHome;
+      }
+    });
+
+    it("an explicit --state-dir keeps choosing the recorded server", async () => {
+      const test = createTestDependencies();
+      const documentPath = path.join(projectDir, "draft.md");
+      fs.writeFileSync(documentPath, COMMENT_DOCUMENT);
+      const managed = await ensureServerRunning(test.deps, { projectDir });
+      const otherPort = await test.deps.findAvailablePortImpl(
+        managed.server.port + 1,
+      );
+      await test.deps.spawnServerProcess({ port: otherPort, projectDir });
+      await openInTab(otherPort, documentPath);
+
+      const watching = runCli(
+        [
+          "watch",
+          documentPath,
+          "--json",
+          "--timeout",
+          "10",
+          "--state-dir",
+          stateDir,
+        ],
+        test.deps,
+      );
+      // The watcher lands on the recorded server, not on the one with the tab.
+      await waitForWatcherOn(managed.server.port, documentPath);
+      await runCli(["stop"], test.deps);
+      expect(await watching).toBe(1);
+    });
+
+    describe("a watch that loses its server exits with an error", () => {
+      const lossEnv = { ROUGHDRAFT_WATCH_MONITOR_MS: "50" };
+
+      async function startWatch(
+        test: ReturnType<typeof createTestDependencies>,
+        extra: string[] = [],
+      ) {
+        const documentPath = path.join(projectDir, "draft.md");
+        fs.writeFileSync(documentPath, OPEN_THREAD_DRAFT);
+        const deps = { ...test.deps, env: { ...test.deps.env, ...lossEnv } };
+        const watching = runCli(
+          ["watch", documentPath, "--timeout", "2", ...extra],
+          deps,
+        );
+        const port = await waitForPersistedPort(test.deps.env);
+        await waitForWatcherOn(port, documentPath);
+        return { watching, port, documentPath };
+      }
+
+      it("when the server is killed mid-watch, within about 3 seconds of --timeout 2", async () => {
+        const test = createTestDependencies();
+        const { watching } = await startWatch(test);
+
+        const killedAt = Date.now();
+        for (const pid of [...serverByPid.keys()]) {
+          await test.deps.stopProcess(pid);
+        }
+        const exitCode = await watching;
+
+        expect(exitCode).toBe(1);
+        expect(Date.now() - killedAt).toBeLessThan(3_000);
+        expect(test.errors).toEqual([
+          expect.stringMatching(
+            /^roughdraft watch: server on port \d+ went away.*; restart watch$/,
+          ),
+        ]);
+      });
+
+      it("when the server is killed and nothing answers on its port, with --json too", async () => {
+        const test = createTestDependencies();
+        const { watching } = await startWatch(test, ["--json"]);
+
+        for (const pid of [...serverByPid.keys()]) {
+          await test.deps.stopProcess(pid);
+          // Nothing marks the process as gone: only the unreachable port tells.
+          runningPids.add(pid);
+        }
+        const killedAt = Date.now();
+        const exitCode = await watching;
+
+        expect(exitCode).toBe(1);
+        expect(Date.now() - killedAt).toBeLessThan(3_000);
+        expect(test.errors.join("\n")).toMatch(/went away; restart watch/);
+        expect(JSON.parse(test.logs[0] ?? "{}")).toMatchObject({
+          disconnected: true,
+          timedOut: false,
+        });
+      });
+
+      it("when server.json starts pointing at another server", async () => {
+        const test = createTestDependencies();
+        const { watching, port } = await startWatch(test);
+        const stateFile = getServerStateFilePath(test.deps.env);
+
+        fs.writeFileSync(
+          stateFile,
+          JSON.stringify({
+            port: port + 1,
+            pid: 987654,
+            startedAt: new Date().toISOString(),
+            url: `http://localhost:${port + 1}`,
+          }),
+        );
+        const changedAt = Date.now();
+        const exitCode = await watching;
+
+        expect(exitCode).toBe(1);
+        expect(Date.now() - changedAt).toBeLessThan(2_000);
+        expect(test.errors).toEqual([
+          expect.stringContaining("roughdraft watch: server.json changed"),
+        ]);
+        expect(test.errors[0]).toContain("restart watch");
+      });
+
+      it("when the server restarts and server.json gets a new pid and start time", async () => {
+        const test = createTestDependencies();
+        const { watching, port } = await startWatch(test);
+        const stateFile = getServerStateFilePath(test.deps.env);
+        const recorded = JSON.parse(fs.readFileSync(stateFile, "utf8")) as {
+          pid: number;
+          startedAt: string;
+        };
+
+        fs.writeFileSync(
+          stateFile,
+          JSON.stringify({
+            port,
+            pid: recorded.pid,
+            startedAt: new Date(Date.now() + 1_000).toISOString(),
+            url: `http://localhost:${port}`,
+          }),
+        );
+        const exitCode = await watching;
+
+        expect(exitCode).toBe(1);
+        expect(test.errors.join("\n")).toContain("server.json changed");
+      });
+
+      it("when server.json is removed", async () => {
+        const test = createTestDependencies();
+        const { watching } = await startWatch(test);
+
+        fs.rmSync(getServerStateFilePath(test.deps.env));
+        const exitCode = await watching;
+
+        expect(exitCode).toBe(1);
+        expect(test.errors).toEqual([
+          "roughdraft watch: server.json was removed; restart watch",
+        ]);
+      });
     });
   });
 });

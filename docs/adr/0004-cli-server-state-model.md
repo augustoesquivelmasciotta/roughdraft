@@ -12,6 +12,19 @@ The server state file records the managed background process, port, URL, and sta
 
 State handling must remain deterministic and testable. Stale-write protection and local-file boundary checks belong in the core server path.
 
+## Clarification (2026-12-20): One Server, Never a Second
+
+On 2026-12-20 four servers ran at once from one install (ports 7373 to 7376). A busy server (dozens of watchers) answered a status request later than the CLI's 750 ms timeout; the CLI read that as "no server", deleted `server.json` and started another on the next free port, whose record then replaced the first. Every `watch` without `--state-file` listened on the newest server and missed comments typed in tabs served by another.
+
+The decision: a command never starts a server while one may be running.
+
+- A recorded server whose process is alive is reused, or, if it does not answer after repeated, longer attempts, the command fails with an error. `server.json` is removed only when its process is gone, its port answers as something else, or it belongs to another checkout; never because one request was slow.
+- With no recorded server, the CLI looks for a Roughdraft server of the same install on the preferred port and the 26 after it (7373 to 7399) and reuses the first. A discovery port that holds a listener which does not answer stops the command with an error.
+- Starting takes a lock next to the state file (`server.json.lock`, a directory, stale after 60 s) and looks again inside it, so commands launched together start one server.
+- The server is started from the filesystem root. It is not limited to a project directory: every request carries its own `projectPath`.
+- `watch`, `open`, `changes`, `mode` and `tabs add` use the server whose tab list names the document, and the managed one otherwise. An explicit `--state-file` or `--state-dir` is a choice of server and skips that lookup.
+- A watch ends with an error, at once, when its server dies or restarts or `server.json` stops naming it; `--timeout` always ends it.
+
 ## What This Explicitly Does Not Mean
 
 The state file is not a project database, collaboration backend, sync system, or persistent document model.

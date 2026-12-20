@@ -1,15 +1,16 @@
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   diffRoughdraftDocuments,
   type RfmDiagnostic,
   validateRoughdraftMarkdown,
 } from "@roughdraft/rfm";
+import { isDocumentMode } from "./document-mode.js";
 import {
   ROUGHDRAFT_BIND_HOST,
   ROUGHDRAFT_DEFAULT_PORT,
@@ -22,7 +23,6 @@ import {
   resolveOrcaTarget,
   runOrcaCommand,
 } from "./orca.js";
-import { isDocumentMode } from "./document-mode.js";
 import { findAvailablePort } from "./ports.js";
 import { replyToComment } from "./review-comments.js";
 import {
@@ -33,8 +33,10 @@ import {
 } from "./review-events.js";
 import {
   ReviewWatchConnectionLostError,
+  ReviewWatchServerChangedError,
   waitForReviewEvents,
 } from "./review-watch.js";
+import { scanUnanswered, type UnansweredComment } from "./unanswered.js";
 import { resolveUpdateStatus, type UpdateStatus } from "./update-status.js";
 
 const AGENT_SETUP_URL = "https://roughdraft.md/setup.md";
@@ -43,6 +45,17 @@ const ROUGHDRAFT_FLAVORED_MARKDOWN_SPEC_URL =
 const AGENT_SETUP_PROMPT = `Install Roughdraft for me using \`npm i -g roughdraft\`, then read ${AGENT_SETUP_URL} and set yourself up to use it.`;
 const STATUS_PATH = "/api/status";
 const STATUS_TIMEOUT_MS = 750;
+// A busy server (many watchers, a big review index) can take longer than
+// STATUS_TIMEOUT_MS to answer. Slow is not dead: it is asked again, with more
+// patience, before anything decides that no server is running.
+const SLOW_STATUS_TIMEOUT_MS = 2_000;
+const SLOW_STATUS_ATTEMPTS = 3;
+// Servers are looked for on this many ports from the preferred one
+// (7373 to 7399 by default) before a new one is started.
+const DISCOVERY_PORT_SPAN = 27;
+const START_LOCK_WAIT_ATTEMPTS = 120;
+const START_LOCK_WAIT_DELAY_MS = 250;
+const START_LOCK_STALE_MS = 60_000;
 const SERVER_WAIT_ATTEMPTS = 40;
 const SERVER_WAIT_DELAY_MS = 150;
 const PROCESS_WAIT_ATTEMPTS = 20;
@@ -55,6 +68,7 @@ const KNOWN_COMMANDS = [
   "stop",
   "watch",
   "reply",
+  "unanswered",
   "tabs",
   "changes",
   "mode",
@@ -949,6 +963,9 @@ function defaultSpawnServerProcess(options: {
   projectDir: string;
 }): SpawnedServer {
   const serverEntryPath = fileURLToPath(new URL("./child.js", import.meta.url));
+  // One server serves every file the user owns (each request names its own
+  // projectPath), so it is not tied to the directory of whoever started it.
+  const serverDir = path.parse(path.resolve(options.projectDir)).root;
   const child = spawn(
     process.execPath,
     [
@@ -956,10 +973,10 @@ function defaultSpawnServerProcess(options: {
       "--port",
       String(options.port),
       "--project-dir",
-      options.projectDir,
+      serverDir,
     ],
     {
-      cwd: options.projectDir,
+      cwd: serverDir,
       detached: true,
       stdio: "ignore",
       windowsHide: true,
@@ -1031,6 +1048,7 @@ function printHelp(log: (message: string) => void) {
   log("  changes <path>     List what changed in a document since a baseline");
   log("  mode <path> [<m>]  Show or set a document's editing mode");
   log("  reply <path>       Reply to a comment in a document");
+  log("  unanswered [path]  List reviewer comments no agent has answered");
   log("  mcp                Start the experimental stdio MCP server");
   log("  doctor [path]      Diagnose setup or validate Markdown");
   log("  help agent         Print the agent setup prompt");
@@ -1056,6 +1074,7 @@ function printHelp(log: (message: string) => void) {
   log("  roughdraft watch ./draft.md --json");
   log("  roughdraft watch ./draft.md --comments --json");
   log('  roughdraft reply ./draft.md --to c1 "Done, moved it above."');
+  log("  roughdraft unanswered ./revisiones --json");
   log("  roughdraft status --json");
   log("  roughdraft status ./draft.md");
   log("");
@@ -1408,6 +1427,34 @@ function printCommandHelp(
     log('  --by <name>          Author of the reply, default "AI"');
     log(
       "  --json               Print {replied, id, parentId} for the new reply",
+    );
+    return;
+  }
+
+  if (command === "unanswered") {
+    log("Usage:");
+    log(
+      "  roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]",
+    );
+    log("");
+    log("Lists the comments a reviewer wrote that no agent has answered: the");
+    log(
+      "comments (and replies) by anyone other than the agent, in a thread that is",
+    );
+    log(
+      "not resolved, with no agent reply after them. Files are read straight from",
+    );
+    log(
+      "disk: no server is started or needed. A directory is scanned recursively",
+    );
+    log("for .md files (default: the current directory). Always exits 0.");
+    log("");
+    log("Flags:");
+    log(
+      "  --older-than <min>   Only comments written at least this many minutes ago",
+    );
+    log(
+      "  --json               Print an array of {path, id, kind, author, at, ageMinutes, anchor, text}",
     );
     return;
   }
@@ -2079,16 +2126,30 @@ function removeServerStateFile(stateFilePath: string) {
   } catch {}
 }
 
-async function getStatusPayload(
+type StatusProbe =
+  | { kind: "ok"; payload: StatusPayload }
+  // Something is listening but did not answer in time: a busy server.
+  | { kind: "slow" }
+  // Nothing answered like Roughdraft (refused, not Roughdraft, bad reply).
+  | { kind: "down" };
+
+function isTimeoutError(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+async function probeStatus(
   port: number,
   deps: CliDependencies,
-): Promise<StatusPayload | null> {
+  timeoutMs = STATUS_TIMEOUT_MS,
+): Promise<StatusProbe> {
+  let slow = false;
   for (const host of [ROUGHDRAFT_BIND_HOST, ...ROUGHDRAFT_LOOPBACK_HOSTS]) {
     try {
       const response = await deps.fetchImpl(
         buildLoopbackUrl(host, port, STATUS_PATH),
         {
-          signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+          signal: AbortSignal.timeout(timeoutMs),
         },
       );
 
@@ -2098,12 +2159,43 @@ async function getStatusPayload(
 
       const payload = (await response.json()) as StatusPayload;
       if (payload.backend === "local-files") {
-        return payload;
+        return { kind: "ok", payload };
       }
-    } catch {}
+    } catch (error) {
+      if (isTimeoutError(error)) slow = true;
+    }
   }
 
-  return null;
+  return slow ? { kind: "slow" } : { kind: "down" };
+}
+
+async function getStatusPayload(
+  port: number,
+  deps: CliDependencies,
+  timeoutMs = STATUS_TIMEOUT_MS,
+): Promise<StatusPayload | null> {
+  const probe = await probeStatus(port, deps, timeoutMs);
+  return probe.kind === "ok" ? probe.payload : null;
+}
+
+/** Asks again while the answer is "slow"; "down" and "ok" are final. */
+async function probeStatusPatiently(
+  port: number,
+  deps: CliDependencies,
+): Promise<StatusProbe> {
+  let probe: StatusProbe = { kind: "slow" };
+  for (
+    let attempt = 0;
+    attempt < SLOW_STATUS_ATTEMPTS && probe.kind === "slow";
+    attempt += 1
+  ) {
+    probe = await probeStatus(
+      port,
+      deps,
+      attempt === 0 ? STATUS_TIMEOUT_MS : SLOW_STATUS_TIMEOUT_MS,
+    );
+  }
+  return probe;
 }
 
 async function waitForServer(port: number, deps: CliDependencies) {
@@ -2223,13 +2315,78 @@ async function normalizeTrackedState(
   return normalizedState;
 }
 
+/**
+ * A Roughdraft server that is running but not answering. Starting another one
+ * next to it is the bug this prevents, so the caller is told instead.
+ */
+class ServerNotAnsweringError extends Error {
+  constructor(port: number, pid: number | null) {
+    super(
+      `A Roughdraft server is running on port ${port}${pid === null ? "" : ` (pid ${pid})`} but is not answering. Not starting a second one. Try again in a moment, or run \`roughdraft stop\` if it is stuck.`,
+    );
+    this.name = "ServerNotAnsweringError";
+  }
+}
+
+function toReusableServer(
+  port: number,
+  payload: StatusPayload,
+  tracked: { pid: number; startedAt: string } | null,
+): ReusableServer {
+  return {
+    port,
+    url: buildPublicBaseUrl(port),
+    tracked: tracked !== null,
+    pid: tracked?.pid ?? null,
+    startedAt: tracked?.startedAt ?? null,
+    documents: payload.documents ?? [],
+  };
+}
+
+/**
+ * Every Roughdraft server of this install that answers on the discovery
+ * ports (the preferred port and the ones after it, 7373 to 7399 by default).
+ * Throws when one is there but not answering, so a busy server is never
+ * mistaken for a missing one.
+ */
+async function discoverServers(
+  deps: CliDependencies,
+  expectedServerRoot: string,
+  extraPorts: number[] = [],
+): Promise<Array<{ port: number; payload: StatusPayload }>> {
+  const preferredPort = getPreferredPort(deps.env);
+  const ports = new Set<number>(extraPorts);
+  for (let offset = 0; offset < DISCOVERY_PORT_SPAN; offset += 1) {
+    ports.add(preferredPort + offset);
+  }
+
+  const probes = await Promise.all(
+    [...ports].map(async (port) => ({
+      port,
+      probe: await probeStatusPatiently(port, deps),
+    })),
+  );
+
+  const found: Array<{ port: number; payload: StatusPayload }> = [];
+  for (const { port, probe } of probes) {
+    if (probe.kind === "slow") throw new ServerNotAnsweringError(port, null);
+    if (
+      probe.kind === "ok" &&
+      probe.payload.serverRoot &&
+      path.resolve(probe.payload.serverRoot) === expectedServerRoot
+    ) {
+      found.push({ port, payload: probe.payload });
+    }
+  }
+  return found.sort((a, b) => a.port - b.port);
+}
+
 async function findReusableServer(
   deps: CliDependencies,
   options: { serverRoot?: string } = {},
 ): Promise<ReusableServer | null> {
   const stateFilePath = getServerStateFilePath(deps.env);
   const persistedState = readServerStateFromDisk(stateFilePath);
-  const preferredPort = getPreferredPort(deps.env);
   const expectedServerRoot = path.resolve(
     options.serverRoot ?? currentServerRoot,
   );
@@ -2241,50 +2398,40 @@ async function findReusableServer(
 
   if (persistedState) {
     const pidRunning = deps.isProcessRunning(persistedState.pid);
-    const statusPayload = await getStatusPayload(persistedState.port, deps);
-
-    if (pidRunning && statusPayload && matchesServerRoot(statusPayload)) {
-      const normalizedState = await normalizeTrackedState(
-        persistedState,
-        stateFilePath,
-      );
-      return {
-        port: normalizedState.port,
-        url: normalizedState.url,
-        tracked: true,
-        pid: normalizedState.pid,
-        startedAt: normalizedState.startedAt,
-        documents: statusPayload.documents ?? [],
-      };
+    if (pidRunning) {
+      // The recorded server is alive. It is reused, or left alone: the
+      // state file is never rewritten or removed under a live server just
+      // because one status request was slow.
+      const probe = await probeStatusPatiently(persistedState.port, deps);
+      if (probe.kind === "slow") {
+        throw new ServerNotAnsweringError(
+          persistedState.port,
+          persistedState.pid,
+        );
+      }
+      if (probe.kind === "ok" && matchesServerRoot(probe.payload)) {
+        const normalizedState = await normalizeTrackedState(
+          persistedState,
+          stateFilePath,
+        );
+        return toReusableServer(normalizedState.port, probe.payload, {
+          pid: normalizedState.pid,
+          startedAt: normalizedState.startedAt,
+        });
+      }
     }
 
+    // The recorded process is gone, the port belongs to something else, or it
+    // is another checkout's server: the record is stale.
     removeServerStateFile(stateFilePath);
-
-    if (statusPayload && matchesServerRoot(statusPayload)) {
-      return {
-        port: persistedState.port,
-        url: buildPublicBaseUrl(persistedState.port),
-        tracked: false,
-        pid: null,
-        startedAt: null,
-        documents: statusPayload.documents ?? [],
-      };
-    }
   }
 
-  const preferredStatus = await getStatusPayload(preferredPort, deps);
-  if (!preferredStatus || !matchesServerRoot(preferredStatus)) {
-    return null;
-  }
-
-  return {
-    port: preferredPort,
-    url: buildPublicBaseUrl(preferredPort),
-    tracked: false,
-    pid: null,
-    startedAt: null,
-    documents: preferredStatus.documents ?? [],
-  };
+  // No recorded server: look for one that is already running, wherever it is
+  // on the discovery ports, before anyone starts another.
+  const discovered = await discoverServers(deps, expectedServerRoot);
+  const first = discovered[0];
+  if (!first) return null;
+  return toReusableServer(first.port, first.payload, null);
 }
 
 export async function readRunningServerState(
@@ -2309,6 +2456,49 @@ export async function readRunningServerState(
   };
 }
 
+/**
+ * One starter at a time: watchers launched together while no server is up
+ * (after an install, say) must not each start their own. The lock is a
+ * directory next to the state file; a lock older than a minute is stale.
+ */
+async function withStartLock<T>(
+  deps: CliDependencies,
+  stateFilePath: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const lockDir = `${stateFilePath}.lock`;
+  fs.mkdirSync(path.dirname(stateFilePath), { recursive: true });
+
+  let acquired = false;
+  for (let attempt = 0; attempt < START_LOCK_WAIT_ATTEMPTS; attempt += 1) {
+    try {
+      fs.mkdirSync(lockDir);
+      acquired = true;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    try {
+      if (Date.now() - fs.statSync(lockDir).mtimeMs > START_LOCK_STALE_MS) {
+        fs.rmSync(lockDir, { recursive: true, force: true });
+        continue;
+      }
+    } catch {}
+    await deps.sleepImpl(START_LOCK_WAIT_DELAY_MS);
+  }
+  if (!acquired) {
+    throw new Error(
+      `Another Roughdraft start is in progress (${lockDir}). Try again in a moment.`,
+    );
+  }
+
+  try {
+    return await work();
+  } finally {
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+}
+
 export async function ensureServerRunning(
   deps: CliDependencies,
   options: { projectDir?: string } = {},
@@ -2320,41 +2510,118 @@ export async function ensureServerRunning(
     return { server: reusableServer, reused: true, portChanged: false };
   }
 
-  const preferredPort = getPreferredPort(deps.env);
-  const port = await deps.findAvailablePortImpl(preferredPort);
-  const projectDir = path.resolve(options.projectDir ?? deps.cwd);
-  const spawned = await deps.spawnServerProcess({
-    port,
-    projectDir,
+  const stateFilePath = getServerStateFilePath(deps.env);
+  return withStartLock(deps, stateFilePath, async () => {
+    // Whoever held the lock may have started the server while this one
+    // waited: look again before starting.
+    const startedMeanwhile = await findReusableServer(deps, {
+      serverRoot: currentServerRoot,
+    });
+    if (startedMeanwhile) {
+      return { server: startedMeanwhile, reused: true, portChanged: false };
+    }
+
+    const preferredPort = getPreferredPort(deps.env);
+    const port = await deps.findAvailablePortImpl(preferredPort);
+    const projectDir = path.resolve(options.projectDir ?? deps.cwd);
+    const spawned = await deps.spawnServerProcess({
+      port,
+      projectDir,
+    });
+
+    try {
+      await waitForServer(port, deps);
+    } catch (error) {
+      await deps.stopProcess(spawned.pid);
+      throw error;
+    }
+
+    const state: RoughdraftServerState = {
+      port,
+      pid: spawned.pid,
+      startedAt: new Date().toISOString(),
+      url: buildPublicBaseUrl(port),
+    };
+    writeServerStateToDisk(stateFilePath, state);
+
+    return {
+      server: {
+        port: state.port,
+        url: state.url,
+        tracked: true,
+        pid: state.pid,
+        startedAt: state.startedAt,
+        documents: [],
+      },
+      reused: false,
+      portChanged: port !== preferredPort,
+    };
   });
+}
 
-  try {
-    await waitForServer(port, deps);
-  } catch (error) {
-    await deps.stopProcess(spawned.pid);
-    throw error;
+/**
+ * The server that serves a document: the one that has it open (its tab list
+ * names the path), the managed one when none has. A state file given with
+ * --state-file or --state-dir is an explicit choice and is used as is.
+ */
+async function resolveServerForDocument(
+  deps: CliDependencies,
+  options: { projectDir: string; documentPath: string },
+): Promise<EnsureRunningResult> {
+  const explicitState =
+    Boolean(deps.env.ROUGHDRAFT_STATE_FILE?.trim()) ||
+    Boolean(deps.env.ROUGHDRAFT_STATE_DIR?.trim());
+  if (!explicitState) {
+    const persisted = readServerStateFromDisk(getServerStateFilePath(deps.env));
+    const discovered = await discoverServers(
+      deps,
+      currentServerRoot,
+      persisted ? [persisted.port] : [],
+    );
+    const wanted = options.documentPath.normalize("NFC");
+    const serving = discovered.filter(({ payload }) =>
+      (payload.documents ?? []).some(
+        (entry) => path.resolve(entry.path).normalize("NFC") === wanted,
+      ),
+    );
+    if (serving.length > 0) {
+      // Several servers can hold the same file; the managed one wins, then
+      // the one whose tab opened last.
+      const managed = serving.find(
+        ({ port }) => persisted !== null && port === persisted.port,
+      );
+      const newest = [...serving].sort((a, b) => {
+        const latest = (entry: (typeof serving)[number]) =>
+          Math.max(
+            ...(entry.payload.documents ?? [])
+              .filter(
+                (doc) => path.resolve(doc.path).normalize("NFC") === wanted,
+              )
+              .map((doc) => Date.parse(doc.openedAt) || 0),
+          );
+        return latest(b) - latest(a);
+      })[0];
+      const chosen = managed ?? newest;
+      if (chosen) {
+        const isRecorded =
+          persisted !== null &&
+          chosen.port === persisted.port &&
+          deps.isProcessRunning(persisted.pid);
+        return {
+          server: toReusableServer(
+            chosen.port,
+            chosen.payload,
+            isRecorded && persisted
+              ? { pid: persisted.pid, startedAt: persisted.startedAt }
+              : null,
+          ),
+          reused: true,
+          portChanged: false,
+        };
+      }
+    }
   }
-
-  const state: RoughdraftServerState = {
-    port,
-    pid: spawned.pid,
-    startedAt: new Date().toISOString(),
-    url: buildPublicBaseUrl(port),
-  };
-  writeServerStateToDisk(getServerStateFilePath(deps.env), state);
-
-  return {
-    server: {
-      port: state.port,
-      url: state.url,
-      tracked: true,
-      pid: state.pid,
-      startedAt: state.startedAt,
-      documents: [],
-    },
-    reused: false,
-    portChanged: port !== preferredPort,
-  };
+  return ensureServerRunning(deps, { projectDir: options.projectDir });
 }
 
 function buildServerStatusJson(
@@ -2730,13 +2997,15 @@ async function runWatch(
   const target = resolveTargetPath(targetPath);
   let serverUrl = options.serverUrl;
   if (!serverUrl) {
-    const result = await ensureServerRunning(deps, {
+    const result = await resolveServerForDocument(deps, {
       projectDir: target.projectDir,
+      documentPath: target.openPath,
     });
     serverUrl = result.server.url;
   }
   const relativePath = path.relative(target.projectDir, target.openPath);
   const reconnectSeconds = readReconnectWindowSeconds(deps.env);
+  const guard = startWatchGuard(deps, serverUrl, reconnectSeconds);
   // Bounded polls: a single request would die after five minutes
   // (UND_ERR_HEADERS_TIMEOUT), and reviews can take much longer.
   let payload: Awaited<ReturnType<typeof waitForReviewEvents>>;
@@ -2757,7 +3026,10 @@ async function runWatch(
       fromNow: !options.replay && options.afterSequence === undefined,
       afterSequence: options.afterSequence,
       failureWindowMs: reconnectSeconds * 1000,
+      signal: guard.signal,
+      failOnRestart: reconnectSeconds === 0,
       onConnectionLost: () => {
+        if (reconnectSeconds === 0) return;
         deps.error(
           `Roughdraft server at ${serverUrl} stopped during the review; waiting up to ${reconnectSeconds} s for it to come back.`,
         );
@@ -2769,10 +3041,23 @@ async function runWatch(
       },
     });
   } catch (error) {
-    if (!(error instanceof ReviewWatchConnectionLostError)) throw error;
+    const strictMessage = describeWatchServerLoss(
+      error,
+      serverUrl,
+      reconnectSeconds,
+    );
+    if (
+      strictMessage === null &&
+      !(error instanceof ReviewWatchConnectionLostError)
+    ) {
+      throw error;
+    }
     // The server died mid-round and never came back: say so instead of
     // throwing, so an agent in the loop knows to reopen rather than guess.
-    const message = `Roughdraft server at ${serverUrl} did not come back within ${reconnectSeconds} s. This command cannot receive Done Reviewing for ${target.openPath}; run \`roughdraft open ${relativeDisplayPath(deps.cwd, target.openPath)}\` again to resume the review.`;
+    const message =
+      strictMessage ??
+      `Roughdraft server at ${serverUrl} did not come back within ${reconnectSeconds} s. This command cannot receive Done Reviewing for ${target.openPath}; run \`roughdraft open ${relativeDisplayPath(deps.cwd, target.openPath)}\` again to resume the review.`;
+    if (strictMessage !== null) deps.error(strictMessage);
     if (json) {
       const disconnected = {
         disconnected: true,
@@ -2783,10 +3068,12 @@ async function runWatch(
       };
       if (options.comments) deps.log(JSON.stringify(disconnected));
       else emitJson(deps.log, disconnected);
-    } else {
+    } else if (strictMessage === null) {
       deps.error(message);
     }
     return 1;
+  } finally {
+    guard.stop();
   }
 
   // A batch window can deliver several events in one round; the newest one
@@ -3044,26 +3331,35 @@ async function runWatchMany(
   const targets = targetPaths.map((targetPath) =>
     resolveTargetPath(targetPath),
   );
-  const first = targets[0];
-  if (!first) return USAGE_ERROR;
-  let serverUrl = options.serverUrl;
-  if (!serverUrl) {
-    const result = await ensureServerRunning(deps, {
-      projectDir: first.projectDir,
-    });
-    serverUrl = result.server.url;
-  }
+  if (!targets[0]) return USAGE_ERROR;
   const reconnectSeconds = readReconnectWindowSeconds(deps.env);
+  // Each file is waited on at the server that serves it.
+  const serverUrls = new Map<string, string>();
+  for (const target of targets) {
+    if (options.serverUrl) {
+      serverUrls.set(target.openPath, options.serverUrl);
+      continue;
+    }
+    const result = await resolveServerForDocument(deps, {
+      projectDir: target.projectDir,
+      documentPath: target.openPath,
+    });
+    serverUrls.set(target.openPath, result.server.url);
+  }
   const pending = new Set(targets.map((target) => target.openPath));
   let failed = false;
 
   await Promise.all(
     targets.map(async (target) => {
+      const serverUrl = serverUrls.get(target.openPath) as string;
+      const guard = startWatchGuard(deps, serverUrl, reconnectSeconds);
       let payload: Awaited<ReturnType<typeof waitForReviewEvents>>;
       try {
         payload = await waitForReviewEvents({
           fetchImpl: deps.fetchImpl,
-          serverUrl: serverUrl as string,
+          serverUrl,
+          signal: guard.signal,
+          failOnRestart: reconnectSeconds === 0,
           target: {
             projectPath: target.projectDir,
             path: path.relative(target.projectDir, target.openPath),
@@ -3074,23 +3370,37 @@ async function runWatchMany(
           failureWindowMs: reconnectSeconds * 1000,
         });
       } catch (error) {
-        if (!(error instanceof ReviewWatchConnectionLostError)) throw error;
+        const strictMessage = describeWatchServerLoss(
+          error,
+          serverUrl,
+          reconnectSeconds,
+        );
+        if (
+          strictMessage === null &&
+          !(error instanceof ReviewWatchConnectionLostError)
+        ) {
+          throw error;
+        }
         failed = true;
+        if (strictMessage !== null) deps.error(strictMessage);
         if (json) {
           deps.log(
             JSON.stringify({
               path: target.openPath,
               disconnected: true,
+              ...(strictMessage !== null ? { error: strictMessage } : {}),
               timedOut: false,
               events: [],
             }),
           );
-        } else {
+        } else if (strictMessage === null) {
           deps.error(
             `Roughdraft server at ${serverUrl} did not come back within ${reconnectSeconds} s; ${target.openPath} cannot receive Done Reviewing. Run \`roughdraft open\` again to resume.`,
           );
         }
         return;
+      } finally {
+        guard.stop();
       }
 
       if (payload.timedOut) {
@@ -3305,8 +3615,9 @@ async function runTabs(
   }
 
   if (action === "add") {
-    const ensured = await ensureServerRunning(deps, {
+    const ensured = await resolveServerForDocument(deps, {
       projectDir: target.projectDir,
+      documentPath: target.openPath,
     });
     const baseUrl = buildPublicBaseUrl(ensured.server.port);
     const payload = await postTabsApi(deps, baseUrl, "/api/tabs/open", {
@@ -3426,7 +3737,10 @@ async function runChanges(
   }
 
   const projectDir = path.dirname(absolutePath);
-  const ensured = await ensureServerRunning(deps, { projectDir });
+  const ensured = await resolveServerForDocument(deps, {
+    projectDir,
+    documentPath: absolutePath,
+  });
   const baseUrl = buildPublicBaseUrl(ensured.server.port);
   const url = new URL("/api/document-baseline", baseUrl);
   url.searchParams.set("projectPath", projectDir);
@@ -3553,7 +3867,10 @@ async function runMode(
   }
 
   const projectDir = path.dirname(absolutePath);
-  const ensured = await ensureServerRunning(deps, { projectDir });
+  const ensured = await resolveServerForDocument(deps, {
+    projectDir,
+    documentPath: absolutePath,
+  });
   const url = new URL(
     "/api/document-mode",
     buildPublicBaseUrl(ensured.server.port),
@@ -3583,6 +3900,87 @@ async function runMode(
     emitJson(deps.log, { documentPath: absolutePath, mode: saved ?? null });
   } else {
     deps.log(saved ?? "suggesting (default, none saved)");
+  }
+  return 0;
+}
+
+const UNANSWERED_USAGE =
+  "Usage: roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>]";
+
+function formatAge(minutes: number | null): string {
+  if (minutes === null) return "age unknown";
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 60 * 48) return `${Math.floor(minutes / 60)} h`;
+  return `${Math.floor(minutes / (60 * 24))} d`;
+}
+
+function runUnanswered(
+  deps: CliDependencies,
+  args: string[],
+  globalJson: boolean,
+): number {
+  let json = globalJson;
+  let olderThan: number | undefined;
+  const targets: string[] = [];
+
+  try {
+    for (let index = 0; index < args.length; index += 1) {
+      const arg = args[index] ?? "";
+      if (arg === "--") {
+        targets.push(...args.slice(index + 1));
+        break;
+      }
+      if (arg === "-h" || arg === "--help") {
+        printCommandHelp("unanswered", deps.log);
+        return 0;
+      }
+      if (arg === "--json") {
+        json = true;
+      } else if (arg === "--older-than" || arg.startsWith("--older-than=")) {
+        const value =
+          arg === "--older-than"
+            ? takeFlagValue(args, index, arg).value
+            : arg.slice("--older-than=".length);
+        if (arg === "--older-than") index += 1;
+        const minutes = Number(value);
+        if (!Number.isFinite(minutes) || minutes < 0) {
+          throw new Error("--older-than needs a number of minutes.");
+        }
+        olderThan = minutes;
+      } else if (arg.startsWith("-") && arg.length > 1) {
+        throw new Error(`Unknown flag: ${arg}`);
+      } else {
+        targets.push(arg);
+      }
+    }
+  } catch (error) {
+    deps.error(error instanceof Error ? error.message : "Invalid usage.");
+    deps.error(UNANSWERED_USAGE);
+    return USAGE_ERROR;
+  }
+
+  const resolved = (targets.length > 0 ? targets : ["."]).map((target) =>
+    path.resolve(deps.cwd, target),
+  );
+  const { comments, problems } = scanUnanswered(resolved, {
+    olderThanMinutes: olderThan,
+  });
+  for (const problem of problems) deps.error(problem);
+
+  if (json) {
+    emitJson(deps.log, comments satisfies UnansweredComment[]);
+    return 0;
+  }
+
+  if (comments.length === 0) {
+    deps.log("No unanswered comments.");
+    return 0;
+  }
+  for (const comment of comments) {
+    const anchor = comment.anchor ? ` on "${comment.anchor}"` : "";
+    deps.log(
+      `${relativeDisplayPath(deps.cwd, comment.path)}  ${comment.id}  ${formatAge(comment.ageMinutes)}${anchor}`,
+    );
   }
   return 0;
 }
@@ -3674,13 +4072,101 @@ function runReply(
   }
 }
 
-const DEFAULT_RECONNECT_SECONDS = 120;
-
+// A watcher whose server goes away, restarts or is replaced in the state file
+// ends with an error at once: an agent that waits on a server it can no longer
+// reach never sees the user's comments. ROUGHDRAFT_WATCH_RECONNECT_SECONDS
+// opts back into waiting for a restarted server for that many seconds.
 function readReconnectWindowSeconds(env: NodeJS.ProcessEnv): number {
   const configured = Number(env.ROUGHDRAFT_WATCH_RECONNECT_SECONDS);
-  return Number.isFinite(configured) && configured > 0
-    ? configured
-    : DEFAULT_RECONNECT_SECONDS;
+  return Number.isFinite(configured) && configured > 0 ? configured : 0;
+}
+
+const WATCH_MONITOR_INTERVAL_MS = 1_000;
+
+function peekServerState(stateFilePath: string): RoughdraftServerState | null {
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(stateFilePath, "utf8"),
+    ) as unknown;
+    return isValidServerState(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+interface WatchGuard {
+  signal: AbortSignal;
+  stop: () => void;
+}
+
+/**
+ * While a watch waits, check once a second that its server is still the one
+ * the state file names: same pid, same start time, same port, process alive.
+ * A change aborts the wait with the message to show. Only a watch that is
+ * strict about its server (no reconnect window) is guarded, and only when the
+ * server it waits on is the recorded one.
+ */
+function startWatchGuard(
+  deps: CliDependencies,
+  serverUrl: string,
+  reconnectSeconds: number,
+): WatchGuard {
+  const controller = new AbortController();
+  const noop = { signal: controller.signal, stop: () => {} };
+  if (reconnectSeconds > 0) return noop;
+
+  const stateFilePath = getServerStateFilePath(deps.env);
+  const recorded = peekServerState(stateFilePath);
+  const port = Number(new URL(serverUrl).port);
+  if (!recorded || recorded.port !== port) return noop;
+
+  const configured = Number(deps.env.ROUGHDRAFT_WATCH_MONITOR_MS);
+  const interval =
+    Number.isFinite(configured) && configured > 0
+      ? configured
+      : WATCH_MONITOR_INTERVAL_MS;
+  const tail = "; restart watch";
+  const timer = setInterval(() => {
+    const current = peekServerState(stateFilePath);
+    let message: string | null = null;
+    if (!current) {
+      message = `roughdraft watch: server.json was removed${tail}`;
+    } else if (
+      current.pid !== recorded.pid ||
+      current.startedAt !== recorded.startedAt ||
+      current.port !== recorded.port
+    ) {
+      message = `roughdraft watch: server.json changed (was pid ${recorded.pid} on port ${recorded.port}, now pid ${current.pid} on port ${current.port})${tail}`;
+    } else if (!deps.isProcessRunning(recorded.pid)) {
+      message = `roughdraft watch: server on port ${port} went away (pid ${recorded.pid} exited)${tail}`;
+    }
+    if (message !== null) {
+      clearInterval(timer);
+      controller.abort(message);
+    }
+  }, interval);
+  timer.unref();
+  return { signal: controller.signal, stop: () => clearInterval(timer) };
+}
+
+/** The line shown when a watch ends because its server is gone or changed. */
+function describeWatchServerLoss(
+  error: unknown,
+  serverUrl: string,
+  reconnectSeconds: number,
+): string | null {
+  const port = new URL(serverUrl).port;
+  if (error instanceof ReviewWatchServerChangedError) {
+    return error.restarted
+      ? `roughdraft watch: server on port ${port} restarted; restart watch`
+      : error.message;
+  }
+  if (error instanceof ReviewWatchConnectionLostError) {
+    return reconnectSeconds > 0
+      ? null
+      : `roughdraft watch: server on port ${port} went away; restart watch`;
+  }
+  return null;
 }
 
 function describeDoneSignal(
@@ -4209,6 +4695,10 @@ export async function runCli(
       return runReply(deps, rest, parsed.global.json);
     }
 
+    if (command === "unanswered") {
+      return runUnanswered(deps, rest, parsed.global.json);
+    }
+
     if (command === "mcp") {
       let options: ParsedCommandOptions;
       try {
@@ -4375,7 +4865,10 @@ export async function runCli(
       if (liveDevFrontend) {
         baseUrl = liveDevFrontend.frontendUrl;
       } else {
-        result = await ensureServerRunning(deps, { projectDir });
+        result = await resolveServerForDocument(deps, {
+          projectDir,
+          documentPath: openPath,
+        });
         baseUrl = buildPublicBaseUrl(result.server.port);
       }
 

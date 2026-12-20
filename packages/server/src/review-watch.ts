@@ -29,6 +29,17 @@ const RETRY_DELAYS_MS = [1_000, 2_000, 3_000];
 /** Give up after this long without a successful poll, unless told otherwise. */
 const DEFAULT_FAILURE_WINDOW_MS = 120_000;
 
+/**
+ * When an overall timeout is set, a poll that has not answered this long after
+ * the deadline is a hung connection: the server answers a poll at its own
+ * timeout, so waiting longer cannot help. Without it a stuck socket kept the
+ * watcher alive for the whole poll grace (30 s) and then another round.
+ */
+const DEADLINE_HANG_SLACK_MS = 1_500;
+
+/** How often the wall clock is compared with the deadline during a poll. */
+const WATCHDOG_INTERVAL_MS = 1_000;
+
 export interface ReviewWatchTarget {
   projectPath: string;
   path: string;
@@ -58,6 +69,13 @@ export interface WaitForReviewEventsOptions {
   headers?: Record<string, string>;
   /** How long the server may stay unreachable before the wait gives up. */
   failureWindowMs?: number;
+  /**
+   * Aborts the wait. The error thrown is a ReviewWatchServerChangedError
+   * carrying the signal's reason (a string or an Error message).
+   */
+  signal?: AbortSignal;
+  /** A server restart (a new instanceId) ends the wait instead of continuing. */
+  failOnRestart?: boolean;
   /** Called once when a poll first fails to reach the server. */
   onConnectionLost?: () => void;
   /** Called when a poll succeeds again after a lost connection. */
@@ -83,6 +101,29 @@ export class ReviewWatchConnectionLostError extends Error {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
     this.name = "ReviewWatchConnectionLostError";
   }
+}
+
+/**
+ * The server this wait was bound to is no longer the one serving it: it
+ * restarted, or the caller (a watchdog on the state file) told the wait to
+ * stop. The message says why and is meant to be shown as is.
+ */
+export class ReviewWatchServerChangedError extends Error {
+  /** True when the server answered as a different instance (a restart). */
+  readonly restarted: boolean;
+
+  constructor(message: string, options: { restarted?: boolean } = {}) {
+    super(message);
+    this.name = "ReviewWatchServerChangedError";
+    this.restarted = options.restarted ?? false;
+  }
+}
+
+function abortReasonMessage(signal: AbortSignal): string {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason.message;
+  if (typeof reason === "string" && reason.length > 0) return reason;
+  return "The wait was aborted.";
 }
 
 export async function waitForReviewEvents(
@@ -117,7 +158,39 @@ export async function waitForReviewEvents(
       ...(fromNow ? {} : { afterSequence }),
     };
 
+    if (options.signal?.aborted) {
+      throw new ReviewWatchServerChangedError(
+        abortReasonMessage(options.signal),
+      );
+    }
+
     let payload: ReviewWatchPayload;
+    const poll = new AbortController();
+    const onCallerAbort = () => poll.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+    // A poll never outlives the overall deadline by more than the slack: a
+    // hung connection ends the wait instead of holding the process.
+    const pollBudgetMs =
+      deadline === null
+        ? (pollSeconds + POLL_GRACE_SECONDS) * 1000
+        : Math.min(
+            (pollSeconds + POLL_GRACE_SECONDS) * 1000,
+            remainingSeconds * 1000 + DEADLINE_HANG_SLACK_MS,
+          );
+    const budgetTimer = setTimeout(
+      () => poll.abort(new Error("The server did not answer the poll.")),
+      pollBudgetMs,
+    );
+    // Timers do not run while the machine sleeps; the wall clock does. This
+    // catches a wait that outlived its deadline across a sleep.
+    const watchdog =
+      deadline !== null && options.now === undefined
+        ? setInterval(() => {
+            if (Date.now() >= deadline + DEADLINE_HANG_SLACK_MS) {
+              poll.abort(new Error("The server did not answer the poll."));
+            }
+          }, WATCHDOG_INTERVAL_MS)
+        : null;
     try {
       const response = await options.fetchImpl(
         new URL("/api/review-events/watch", options.serverUrl),
@@ -125,9 +198,7 @@ export async function waitForReviewEvents(
           method: "POST",
           headers: { "Content-Type": "application/json", ...options.headers },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(
-            (pollSeconds + POLL_GRACE_SECONDS) * 1000,
-          ),
+          signal: poll.signal,
         },
       );
       if (!response.ok) {
@@ -140,6 +211,11 @@ export async function waitForReviewEvents(
       // An HTTP error status is an answer from the server, not a lost
       // connection: report it instead of retrying.
       if (error instanceof ReviewWatchHttpError) throw error;
+      if (options.signal?.aborted) {
+        throw new ReviewWatchServerChangedError(
+          abortReasonMessage(options.signal),
+        );
+      }
 
       if (failingSince === null) {
         failingSince = now();
@@ -155,8 +231,18 @@ export async function waitForReviewEvents(
         1_000;
       failures += 1;
       reprime = true;
-      await sleep(delay);
+      // Never sleep past the deadline: a retry delay must not stretch a
+      // short --timeout.
+      const untilDeadline =
+        deadline === null
+          ? delay
+          : Math.max(0, Math.min(delay, deadline - now()));
+      await sleep(untilDeadline);
       continue;
+    } finally {
+      clearTimeout(budgetTimer);
+      if (watchdog !== null) clearInterval(watchdog);
+      options.signal?.removeEventListener("abort", onCallerAbort);
     }
 
     if (failingSince !== null) options.onReconnected?.();
@@ -171,6 +257,12 @@ export async function waitForReviewEvents(
       const restarted =
         knownInstanceId !== null && instanceId !== knownInstanceId;
       knownInstanceId = instanceId;
+      if (restarted && options.failOnRestart) {
+        throw new ReviewWatchServerChangedError(
+          "The server restarted during the wait.",
+          { restarted: true },
+        );
+      }
       if (restarted && !fromNow) {
         // The poll was filtered with the old server's cursor. Every event
         // the new server has happened after the restart, so after this

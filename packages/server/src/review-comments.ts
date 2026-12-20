@@ -11,7 +11,7 @@ import type { ReviewCommentAddedItem } from "./review-events.js";
 // reviewer (a comment with no author included).
 const AGENT_AUTHOR = "ai";
 
-function isAgentAuthored(item: RfmReviewItem): boolean {
+export function isAgentAuthored(item: RfmReviewItem): boolean {
   return item.author?.trim().toLowerCase() === AGENT_AUTHOR;
 }
 

@@ -147,7 +147,7 @@ The user's rule (2026-12-12): every change that lands on `main` is installed rig
 2. Verify:
    - `roughdraft status --json` shows `managed: true` with a new `pid`;
    - `bash scripts/check-installed.sh` exits 0. The daily 09:20 check must stay quiet.
-   - If the server is not managed (an old server reused), stop it and run `roughdraft start`.
+   - If the server is not managed (an old server reused), stop it and run `roughdraft start`. The CLI never starts a second server next to a running one, so an extra server from an older version has to be stopped by hand (by its pid).
 3. The open tab windows report their tabs again on their next poll, so documents come back by themselves. Compare `GET /api/tabs` before and after. Reopen only what is missing, as tabs of one window, with `~/.claude/bin/roughdraft-focus`. Never use one window per document.
 
 ## Plan Writing Workflow

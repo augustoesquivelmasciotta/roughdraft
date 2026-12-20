@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   MAX_REVIEW_POLL_SECONDS,
   ReviewWatchConnectionLostError,
+  ReviewWatchServerChangedError,
   waitForReviewEvents,
 } from "./review-watch";
 
@@ -295,5 +296,136 @@ describe("waitForReviewEvents across a server restart", () => {
     });
 
     expect(Math.max(...delays)).toBeLessThanOrEqual(3_000);
+  });
+});
+
+describe("a watch always ends (real clock)", () => {
+  async function elapsed(run: () => Promise<unknown>) {
+    const started = Date.now();
+    const outcome = await run().then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    return { ms: Date.now() - started, ...outcome };
+  }
+
+  it("ends near --timeout when the server accepts the request and never answers", async () => {
+    // A hung connection: the request only ends when it is aborted.
+    const fetchImpl: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason),
+        );
+      });
+
+    const result = await elapsed(() =>
+      waitForReviewEvents({
+        fetchImpl,
+        serverUrl: "http://localhost:1",
+        target,
+        timeoutSeconds: 1,
+        failureWindowMs: 0,
+      }),
+    );
+
+    expect("error" in result && result.error).toBeInstanceOf(
+      ReviewWatchConnectionLostError,
+    );
+    // Without the deadline slack this waited out the 30 s poll grace.
+    expect(result.ms).toBeLessThan(3_000);
+  });
+
+  it("ends near --timeout when the server is unreachable, even with a reconnect window", async () => {
+    const fetchImpl: typeof fetch = async () => {
+      throw connectionReset();
+    };
+
+    const result = await elapsed(() =>
+      waitForReviewEvents({
+        fetchImpl,
+        serverUrl: "http://localhost:1",
+        target,
+        timeoutSeconds: 1,
+        failureWindowMs: 120_000,
+      }),
+    );
+
+    expect("error" in result && result.error).toBeInstanceOf(
+      ReviewWatchConnectionLostError,
+    );
+    // The retry delay (1 s, then 2 s, then 3 s) is cut at the deadline.
+    expect(result.ms).toBeLessThan(2_500);
+  });
+
+  it("ends at once when the first poll cannot reach the server and there is no reconnect window", async () => {
+    const fetchImpl: typeof fetch = async () => {
+      throw connectionReset();
+    };
+
+    const result = await elapsed(() =>
+      waitForReviewEvents({
+        fetchImpl,
+        serverUrl: "http://localhost:1",
+        target,
+        timeoutSeconds: 60,
+        failureWindowMs: 0,
+      }),
+    );
+
+    expect("error" in result && result.error).toBeInstanceOf(
+      ReviewWatchConnectionLostError,
+    );
+    expect(result.ms).toBeLessThan(1_000);
+  });
+
+  it("ends with the caller's reason when the signal aborts a poll in flight", async () => {
+    const fetchImpl: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason),
+        );
+      });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort("server.json changed"), 50);
+
+    const result = await elapsed(() =>
+      waitForReviewEvents({
+        fetchImpl,
+        serverUrl: "http://localhost:1",
+        target,
+        signal: controller.signal,
+        failureWindowMs: 120_000,
+      }),
+    );
+
+    expect("error" in result && result.error).toBeInstanceOf(
+      ReviewWatchServerChangedError,
+    );
+    expect(("error" in result && (result.error as Error).message) || "").toBe(
+      "server.json changed",
+    );
+    expect(result.ms).toBeLessThan(1_000);
+  });
+
+  it("ends when the answering server is a different instance and failOnRestart is set", async () => {
+    const { fetchImpl, now, sleep } = scriptedServer([
+      { timedOut: true, nextSequence: 1, instanceId: "first" },
+      { timedOut: true, nextSequence: 1, instanceId: "second" },
+    ]);
+
+    await expect(
+      waitForReviewEvents({
+        fetchImpl,
+        serverUrl: "http://localhost:1",
+        target,
+        timeoutSeconds: 1_000,
+        failOnRestart: true,
+        now,
+        sleep,
+      }),
+    ).rejects.toMatchObject({
+      name: "ReviewWatchServerChangedError",
+      restarted: true,
+    });
   });
 });
