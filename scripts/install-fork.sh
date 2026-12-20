@@ -74,28 +74,38 @@ roughdraft_bin="$prefix/bin/roughdraft"
 if "$roughdraft_bin" status >/dev/null 2>&1; then
   server_url="$("$roughdraft_bin" status 2>/dev/null | grep -Eo 'http://[^ ]+' | head -1)"
   log "Restarting the server at $server_url..."
-  "$roughdraft_bin" stop >/dev/null
-  (cd "$HOME" && "$roughdraft_bin" start >/dev/null)
+  # A server that server.json does not record (started by another agent's
+  # `roughdraft open` or `watch`, for example between stop and start, seen on
+  # 2026-12-20) cannot be stopped with `roughdraft stop`, and `start` reuses
+  # it. Stop it by its pid instead, so the install always ends managed.
+  status_field() {
+    "$roughdraft_bin" status --json 2>/dev/null |
+      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{const v=JSON.parse(r)[process.argv[1]];console.log(v??"")}catch{console.log("")}})' "$1"
+  }
+  stop_unmanaged_server() {
+    local url pid
+    url="$(status_field url)"
+    [[ -n "$url" ]] || return 0
+    pid="$(curl -fsS --max-time 3 "$url/api/status" 2>/dev/null |
+      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).pid??"")}catch{console.log("")}})')"
+    [[ -n "$pid" ]] || return 0
+    log "Stopping an unmanaged server (pid $pid) at $url."
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  }
 
-  # Between stop and start, any `roughdraft open` or `watch` from another agent
-  # can start its own server, which is then not recorded in server.json (seen
-  # on 2026-12-20). `start` reuses it, so the install would end unmanaged.
-  # Replace it with a managed one.
+  if [[ "$(status_field managed)" == "true" ]]; then
+    "$roughdraft_bin" stop >/dev/null
+  else
+    stop_unmanaged_server
+  fi
+  (cd "$HOME" && "$roughdraft_bin" start >/dev/null)
   for attempt in 1 2 3; do
-    managed="$("$roughdraft_bin" status --json 2>/dev/null |
-      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).managed===true)}catch{console.log(false)}})')"
-    [[ "$managed" == "true" ]] && break
-    stray_url="$("$roughdraft_bin" status --json 2>/dev/null |
-      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).url??"")}catch{}})')"
-    stray_pid="$(curl -fsS --max-time 3 "$stray_url/api/status" 2>/dev/null |
-      node -e 'let r="";process.stdin.on("data",c=>r+=c).on("end",()=>{try{console.log(JSON.parse(r).pid??"")}catch{}})')"
-    [[ -n "$stray_pid" ]] || break
-    log "An unmanaged server (pid $stray_pid) started during the restart; replacing it (try $attempt)."
-    kill "$stray_pid" 2>/dev/null || true
-    for _ in $(seq 1 50); do kill -0 "$stray_pid" 2>/dev/null || break; sleep 0.1; done
+    [[ "$(status_field managed)" == "true" ]] && break
+    stop_unmanaged_server
     (cd "$HOME" && "$roughdraft_bin" start >/dev/null)
   done
-  "$roughdraft_bin" status --json 2>/dev/null | grep -q '"managed": true' ||
+  [[ "$(status_field managed)" == "true" ]] ||
     fail "The server at $server_url is not managed after the restart. Stop it by its pid and run 'roughdraft start'."
 
   # Open tabs keep running the old code until they reload.
