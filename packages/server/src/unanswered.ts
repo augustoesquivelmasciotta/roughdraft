@@ -1,23 +1,34 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   extractRoughdraftReviewIndex,
   type RfmReviewItem,
 } from "@roughdraft/rfm";
+import {
+  defaultStateDir,
+  parseTaskItems,
+  type RecordedTick,
+  TickStore,
+} from "./ticks.js";
 
-/** One reviewer comment (or reply) that no agent has answered since. */
+/**
+ * One reviewer entry that no agent has answered since: a comment, a reply, a
+ * suggestion edit, or a box the reviewer ticked.
+ */
 export interface UnansweredComment {
   path: string;
+  /** For a tick, `tick:<short hash of the item text>`. */
   id: string;
-  kind: "comment" | "reply";
+  kind: "comment" | "reply" | "suggestion" | "tick";
   author: string | null;
   /** The `at=` of the comment; null when it has none. */
   at: string | null;
   /** Whole minutes since `at`; null when `at` is missing or unreadable. */
   ageMinutes: number | null;
-  /** The text the thread is anchored to, shortened. */
+  /** The text the thread is anchored to, shortened; for a tick, the item's text. */
   anchor: string;
-  /** The comment's own text, shortened. */
+  /** The entry's own text, shortened; for a suggestion, the proposed text. */
   text: string;
 }
 
@@ -41,20 +52,35 @@ function timeOf(item: RfmReviewItem): number | null {
 }
 
 /**
- * The comments in one document that wait for an agent. Only the reviewer is
- * known: `by="user"` unless `options.reviewers` says otherwise (names match
- * ignoring case), and a comment with no `by` counts as the reviewer. Every
- * other author is an agent, whatever the label (`AI`, `agent`, `claude`...).
+ * What in one document waits for an agent: comments, replies, suggestion edits
+ * and ticked boxes. Only the reviewer is known: `by="user"` unless
+ * `options.reviewers` says otherwise (names match ignoring case), and an entry
+ * with no `by` counts as the reviewer. Every other author is an agent, whatever
+ * the label (`AI`, `agent`, `claude`...).
+ *
  * A thread that is not resolved is listed once, through its newest reviewer
- * entry (comment or reply), and only when no agent entry (comment or reply)
- * comes after it. A reply that answers a later reply counts: `c1` (reviewer),
- * `c2` (agent, re c1), `c3` (reviewer, re c2) leaves only `c3` waiting.
- * "After" follows `at=` when both entries have one, and the order in the file
- * otherwise. Agent entries are never listed. Suggestions are not comments.
+ * entry (comment, reply or suggestion), and only when no agent entry comes
+ * after it. A suggestion is the root of its thread like a comment is: it waits
+ * until an agent replies to it (`re="s1"`) or it is resolved, accepted or
+ * rejected. A reply that answers a later reply counts: `c1` (reviewer), `c2`
+ * (agent, re c1), `c3` (reviewer, re c2) leaves only `c3` waiting. "After"
+ * follows `at=` when both entries have one, and the order in the file
+ * otherwise. Agent entries are never listed.
+ *
+ * A tick (`options.ticks`, recorded by the server when the browser saves)
+ * waits while its item is still ticked in the file and no agent entry newer
+ * than the tick sits in that item (its line plus the lines nested under it).
+ * An item that is gone, unticked, or answered is not listed. Boxes ticked in
+ * the file that were never recorded are not listed.
  */
 export function findUnansweredComments(
   markdown: string,
-  options: { path: string; now?: number; reviewers?: string[] },
+  options: {
+    path: string;
+    now?: number;
+    reviewers?: string[];
+    ticks?: RecordedTick[];
+  },
 ): UnansweredComment[] {
   const reviewerNames = new Set(
     (options.reviewers && options.reviewers.length > 0
@@ -94,17 +120,17 @@ export function findUnansweredComments(
 
   const threads = new Map<string, RfmReviewItem[]>();
   for (const item of items) {
-    if (item.kind !== "comment" && item.kind !== "reply") continue;
     const root = rootOf(item);
     const members = threads.get(root.id) ?? [];
     members.push(item);
     threads.set(root.id, members);
   }
 
-  const waiting: UnansweredComment[] = [];
+  const waiting: Array<UnansweredComment & { line: number }> = [];
   for (const [rootId, members] of threads) {
     const root = byId.get(rootId);
-    if (root?.status === "resolved") continue;
+    if (root?.status && CLOSED_STATUSES.has(root.status.toLowerCase()))
+      continue;
     let newestReviewer: RfmReviewItem | null = null;
     for (const item of members) {
       if (!isReviewer(item)) continue;
@@ -118,21 +144,87 @@ export function findUnansweredComments(
       continue;
     }
     const at = timeOf(newest);
+    const isSuggestion = newest.kind === "suggestion";
     waiting.push({
       path: options.path,
       id: newest.id,
-      kind: newest.kind as "comment" | "reply",
+      kind: newest.kind,
       author: newest.author,
       at: newest.createdAt,
       ageMinutes:
         at === null ? null : Math.max(0, Math.floor((now - at) / 60_000)),
-      anchor: excerpt(root?.anchorText ?? newest.anchorText),
-      text: excerpt(newest.text),
+      anchor: excerpt(
+        isSuggestion
+          ? (root?.originalText ?? root?.text)
+          : (root?.anchorText ?? newest.anchorText),
+      ),
+      text: excerpt(
+        isSuggestion
+          ? (newest.replacementText ?? newest.text ?? newest.originalText)
+          : newest.text,
+      ),
+      line: newest.line,
     });
   }
-  return waiting.sort(
-    (a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0),
+
+  for (const tick of options.ticks ?? []) {
+    const waitingTick = tickWaiting(tick, markdown, items, isReviewer);
+    if (!waitingTick) continue;
+    const at = Date.parse(tick.at);
+    waiting.push({
+      path: options.path,
+      id: `tick:${crypto.createHash("sha256").update(tick.itemText).digest("hex").slice(0, 8)}`,
+      kind: "tick",
+      author: "user",
+      at: tick.at,
+      ageMinutes: Number.isNaN(at)
+        ? null
+        : Math.max(0, Math.floor((now - at) / 60_000)),
+      anchor: excerpt(tick.itemText),
+      text: "Ticked this box",
+      line: waitingTick.line,
+    });
+  }
+
+  return waiting
+    .sort((a, b) => a.line - b.line)
+    .map(({ line: _line, ...entry }) => entry);
+}
+
+/** Statuses that close a thread: nothing in it waits any more. */
+const CLOSED_STATUSES = new Set(["resolved", "accepted", "rejected"]);
+
+/**
+ * The item of a recorded tick when it still waits: still ticked in the file
+ * and with no agent entry newer than the tick inside it. Null when the item is
+ * gone, unticked, or answered.
+ */
+function tickWaiting(
+  tick: RecordedTick,
+  markdown: string,
+  items: RfmReviewItem[],
+  isReviewer: (item: RfmReviewItem) => boolean,
+): { line: number } | null {
+  const tickedAt = Date.parse(tick.at);
+  const candidates = parseTaskItems(markdown).filter(
+    (item) => item.checked && item.text === tick.itemText,
   );
+  for (const candidate of candidates) {
+    const answered = items.some((entry) => {
+      if (isReviewer(entry)) return false;
+      if (entry.line < candidate.line || entry.line > candidate.endLine) {
+        return false;
+      }
+      const entryAt = entry.createdAt ? Date.parse(entry.createdAt) : NaN;
+      // An agent entry with no readable time cannot be told from an old one;
+      // the item's own lines are all that places it, so it counts as an answer.
+      return Number.isNaN(entryAt) || Number.isNaN(tickedAt)
+        ? true
+        : entryAt > tickedAt;
+    });
+    if (!answered) return { line: candidate.line };
+  }
+  return null;
 }
 
 /** Every `.md` file under a directory, recursively; hidden directories and node_modules are skipped. */
@@ -168,8 +260,8 @@ export interface ScanUnansweredResult {
 }
 
 /**
- * Reads the files straight from disk (no server) and lists the comments that
- * wait for an agent. Files may be named directly or found inside directories.
+ * Reads the files and the recorded ticks straight from disk (no server) and
+ * lists what waits for an agent. Files may be named directly or found inside directories.
  */
 export function scanUnanswered(
   targets: string[],
@@ -177,8 +269,13 @@ export function scanUnanswered(
     now?: number;
     olderThanMinutes?: number;
     reviewers?: string[];
+    /** Where the server keeps its state (`<dir>/ticks`); defaults to `~/.roughdraft/state`. */
+    stateDir?: string;
   } = {},
 ): ScanUnansweredResult {
+  const tickStore = TickStore.forStateDir(
+    options.stateDir ?? defaultStateDir(),
+  );
   const problems: string[] = [];
   const files: string[] = [];
   for (const target of targets) {
@@ -213,6 +310,7 @@ export function scanUnanswered(
       path: file,
       now: options.now,
       reviewers: options.reviewers,
+      ticks: tickStore.read(file),
     })) {
       if (
         options.olderThanMinutes !== undefined &&

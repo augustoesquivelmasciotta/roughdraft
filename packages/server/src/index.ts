@@ -28,6 +28,7 @@ import {
   runOrcaCommand,
 } from "./orca.js";
 import { detectNewReviewerComments } from "./review-comments.js";
+import { TickStore } from "./ticks.js";
 import { ReviewEventQueue } from "./review-events.js";
 import { ReviewRoundStore } from "./review-round.js";
 import {
@@ -521,6 +522,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const documentModes = new DocumentModeStore(
     path.join(stateDir, "document-modes"),
   );
+  const tickStore = TickStore.forStateDir(stateDir);
   const remoteSessions = new Map<string, RemoteSession>();
 
   const publicOrigin = `http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`;
@@ -1008,7 +1010,12 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       return;
     }
     const { content } = req.body as { content: string };
+    let previousPageContent: string | null = null;
+    try {
+      previousPageContent = fs.readFileSync(filePath, "utf-8");
+    } catch {}
     fs.writeFileSync(filePath, content);
+    recordTicksBySave(filePath, previousPageContent, content);
     res.json({ id, title: titleFromContent(content, id), content });
   });
 
@@ -1051,6 +1058,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     fs.writeFileSync(absolutePath, content);
     recordDocumentSave(absolutePath);
+    recordTicksBySave(absolutePath, previousContent, content);
     emitCommentsAddedBySave(
       { absolutePath, projectDir, relativePath },
       previousContent,
@@ -1117,6 +1125,19 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
   // A save that adds reviewer comments wakes the agents watching with
   // includeComments. It never fails the save itself.
+  // Agents edit files on disk, so a box flipped through a browser save is the
+  // reviewer's tick. Markdown keeps no author or time for it; this does.
+  function recordTicksBySave(
+    absolutePath: string,
+    previousContent: string | null,
+    content: string,
+  ): void {
+    if (previousContent === null || typeof content !== "string") return;
+    try {
+      tickStore.recordFromSave(absolutePath, previousContent, content);
+    } catch {}
+  }
+
   function emitCommentsAddedBySave(
     target: { absolutePath: string; projectDir: string; relativePath: string },
     previousContent: string | null,

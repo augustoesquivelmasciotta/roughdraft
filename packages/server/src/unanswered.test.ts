@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli";
+import { TickStore } from "./ticks";
 import { findUnansweredComments, scanUnanswered } from "./unanswered";
 
 const NOW = Date.parse("2026-12-20T12:00:00.000Z");
@@ -274,6 +275,213 @@ describe("findUnansweredComments", () => {
   });
 });
 
+describe("findUnansweredComments: suggestions", () => {
+  const find = (markdown: string) =>
+    findUnansweredComments(markdown, { path: "/d.md", now: NOW });
+
+  const withSuggestions = (
+    body: string,
+    suggestions: string,
+    comments = "",
+  ): string =>
+    [
+      body,
+      "",
+      "---",
+      ...(comments ? ["comments:", comments] : []),
+      "suggestions:",
+      suggestions,
+      "",
+    ].join("\n");
+
+  it("lists a reviewer suggestion with no reply", () => {
+    const markdown = withSuggestions(
+      "Add {++one example++}{#s1} here.",
+      entry("s1", "user", "2026-12-20T11:00:00.000Z"),
+    );
+
+    expect(find(markdown)).toEqual([
+      expect.objectContaining({
+        id: "s1",
+        kind: "suggestion",
+        author: "user",
+        ageMinutes: 60,
+        text: "one example",
+      }),
+    ]);
+  });
+
+  it("lists a deletion and a substitution too", () => {
+    const markdown = withSuggestions(
+      "Drop {--this--}{#s1} and {~~old~>new~~}{#s2}.",
+      [
+        entry("s1", "user", "2026-12-20T11:00:00.000Z"),
+        entry("s2", "user", "2026-12-20T11:01:00.000Z"),
+      ].join("\n"),
+    );
+
+    expect(find(markdown).map((item) => [item.id, item.kind])).toEqual([
+      ["s1", "suggestion"],
+      ["s2", "suggestion"],
+    ]);
+  });
+
+  it("does not list a suggestion an agent replied to (re=)", () => {
+    const markdown = withSuggestions(
+      "Add {++one example++}{#s1} here.\n\n{>>Done.<<}{#c1}",
+      entry("s1", "user", "2026-12-20T11:00:00.000Z"),
+      entry("c1", "AI", "2026-12-20T11:05:00.000Z", "s1"),
+    );
+
+    expect(find(markdown)).toEqual([]);
+  });
+
+  it("lists a suggestion again when the reviewer answers the agent's reply", () => {
+    const markdown = withSuggestions(
+      "Add {++one example++}{#s1} here.\n\n{>>Done.<<}{#c1}\n{>>Not that.<<}{#c2}",
+      entry("s1", "user", "2026-12-20T11:00:00.000Z"),
+      [
+        entry("c1", "AI", "2026-12-20T11:05:00.000Z", "s1"),
+        entry("c2", "user", "2026-12-20T11:10:00.000Z", "c1"),
+      ].join("\n"),
+    );
+
+    expect(find(markdown).map((item) => [item.id, item.kind])).toEqual([
+      ["c2", "reply"],
+    ]);
+  });
+
+  it("does not list an agent's suggestion", () => {
+    const markdown = withSuggestions(
+      "Add {++one example++}{#s1} here.",
+      entry("s1", "AI", "2026-12-20T11:00:00.000Z"),
+    );
+
+    expect(find(markdown)).toEqual([]);
+  });
+
+  it("does not list a suggestion that was resolved, accepted or rejected", () => {
+    for (const status of ["resolved", "accepted", "rejected"]) {
+      const markdown = withSuggestions(
+        "Add {++one example++}{#s1} here.",
+        `${entry("s1", "user", "2026-12-20T11:00:00.000Z")}\n    status: ${status}`,
+      );
+
+      expect(find(markdown), status).toEqual([]);
+    }
+  });
+
+  it("counts a suggestion with no author as the reviewer's", () => {
+    const markdown = withSuggestions(
+      "Add {++one example++}{#s1} here.",
+      '  s1:\n    at: "2026-12-20T11:00:00.000Z"',
+    );
+
+    expect(find(markdown)).toHaveLength(1);
+  });
+});
+
+describe("findUnansweredComments: ticks", () => {
+  const TICK_AT = "2026-12-20T11:00:00.000Z";
+  const tick = (itemText: string, at = TICK_AT) => ({
+    path: "/d.md",
+    itemText,
+    at,
+    by: "user" as const,
+  });
+  const find = (markdown: string, ticks = [tick("Ship it")]) =>
+    findUnansweredComments(markdown, { path: "/d.md", now: NOW, ticks });
+
+  it("lists a recorded tick whose item is still ticked", () => {
+    expect(find("- [x] Ship it\n- [ ] Other\n")).toEqual([
+      expect.objectContaining({
+        id: expect.stringMatching(/^tick:[0-9a-f]{8}$/),
+        kind: "tick",
+        author: "user",
+        at: TICK_AT,
+        ageMinutes: 60,
+        anchor: "Ship it",
+      }),
+    ]);
+  });
+
+  it("gives the same id to the same item text", () => {
+    const first = find("- [x] Ship it\n")[0]?.id;
+    const second = find("intro\n\n- [x] Ship it\n")[0]?.id;
+
+    expect(first).toBe(second);
+  });
+
+  it("does not list a tick whose item was unticked", () => {
+    expect(find("- [ ] Ship it\n")).toEqual([]);
+  });
+
+  it("does not list a tick whose item is gone from the file", () => {
+    expect(find("- [x] Something else\n")).toEqual([]);
+  });
+
+  it("does not list a tick an agent answered inside the item, after it", () => {
+    const markdown = [
+      "- [x] Ship it",
+      "  - note {>>Shipped.<<}{#c1}",
+      "",
+      "---",
+      "comments:",
+      entry("c1", "AI", "2026-12-20T11:05:00.000Z"),
+      "",
+    ].join("\n");
+
+    expect(find(markdown)).toEqual([]);
+  });
+
+  it("still lists a tick when the agent entry is older than the tick or outside the item", () => {
+    const older = [
+      "- [x] Ship it {>>Earlier.<<}{#c1}",
+      "",
+      "---",
+      "comments:",
+      entry("c1", "AI", "2026-12-20T10:00:00.000Z"),
+      "",
+    ].join("\n");
+    const outside = [
+      "- [x] Ship it",
+      "- [ ] Other {>>Elsewhere.<<}{#c1}",
+      "",
+      "---",
+      "comments:",
+      entry("c1", "AI", "2026-12-20T11:05:00.000Z"),
+      "",
+    ].join("\n");
+
+    expect(find(older)).toHaveLength(1);
+    expect(find(outside)).toHaveLength(1);
+  });
+
+  it("lists nothing for checked boxes that were never recorded", () => {
+    const markdown = "- [x] Old checklist\n- [x] Another\n";
+
+    expect(find(markdown, [])).toEqual([]);
+  });
+
+  it("lists ticks and comments together in file order", () => {
+    const markdown = [
+      "- [x] Ship it",
+      "",
+      "A {==b==}{>>x<<}{#c1} c.",
+      "",
+      "---",
+      "comments:",
+      entry("c1", "user", "2026-12-20T10:00:00.000Z"),
+      "",
+    ].join("\n");
+
+    expect(find(markdown).map((item) => item.kind)).toEqual([
+      "tick",
+      "comment",
+    ]);
+  });
+});
+
 describe("scanUnanswered", () => {
   let dir: string;
 
@@ -332,6 +540,43 @@ describe("scanUnanswered", () => {
     expect(problems).toEqual([
       `Path not found: ${path.join(dir, "missing.md")}`,
     ]);
+  });
+
+  it("reads the ticks the server recorded from the state dir, with no server", () => {
+    const file = path.join(dir, "d.md");
+    const stateDir = path.join(dir, "state");
+    fs.writeFileSync(file, "- [ ] Ship it\n- [ ] Keep\n");
+    TickStore.forStateDir(stateDir).recordFromSave(
+      file,
+      "- [ ] Ship it\n- [ ] Keep\n",
+      "- [x] Ship it\n- [ ] Keep\n",
+      "2026-12-20T11:00:00.000Z",
+    );
+
+    expect(scanUnanswered([dir], { now: NOW, stateDir }).comments).toEqual([]);
+
+    fs.writeFileSync(file, "- [x] Ship it\n- [ ] Keep\n");
+    const waiting = scanUnanswered([dir], { now: NOW, stateDir }).comments;
+    expect(waiting).toEqual([
+      expect.objectContaining({ kind: "tick", path: file, anchor: "Ship it" }),
+    ]);
+    expect(
+      scanUnanswered([dir], { now: NOW, stateDir, olderThanMinutes: 61 })
+        .comments,
+    ).toEqual([]);
+
+    fs.writeFileSync(path.join(dir, "moved-decidido.md"), "- [x] Ship it\n");
+    fs.writeFileSync(file, "- [ ] Keep\n");
+    expect(scanUnanswered([file], { now: NOW, stateDir }).comments).toEqual([]);
+  });
+
+  it("lists nothing for ticked boxes when no tick was ever recorded", () => {
+    fs.writeFileSync(path.join(dir, "d.md"), "- [x] Old\n- [x] Older\n");
+
+    expect(
+      scanUnanswered([dir], { now: NOW, stateDir: path.join(dir, "state") })
+        .comments,
+    ).toEqual([]);
   });
 });
 
@@ -440,6 +685,52 @@ describe("roughdraft unanswered", () => {
       "c1",
       "c2",
     ]);
+  });
+
+  it("lists a suggestion and a recorded tick, with --state-dir, in JSON", async () => {
+    const file = path.join(dir, "d.md");
+    const stateDir = path.join(dir, "ticks-state");
+    fs.writeFileSync(
+      file,
+      [
+        "Add {++one example++}{#s1} here.",
+        "",
+        "- [x] Ship it",
+        "",
+        "---",
+        "suggestions:",
+        entry("s1", "user", "2026-12-20T10:00:00.000Z"),
+        "",
+      ].join("\n"),
+    );
+    TickStore.forStateDir(stateDir).recordFromSave(
+      file,
+      "- [ ] Ship it\n",
+      "- [x] Ship it\n",
+      "2026-12-20T10:30:00.000Z",
+    );
+
+    expect(
+      await runCli(
+        ["unanswered", dir, "--json", "--state-dir", stateDir],
+        deps(),
+      ),
+    ).toBe(0);
+    const parsed = JSON.parse(logs.join("\n")) as Array<{
+      id: string;
+      kind: string;
+      anchor: string;
+    }>;
+    expect(parsed.map((item) => item.kind)).toEqual(["suggestion", "tick"]);
+    expect(parsed[1]).toMatchObject({ anchor: "Ship it" });
+
+    logs.length = 0;
+    await runCli(["unanswered", dir, "--json"], deps());
+    expect(
+      (JSON.parse(logs.join("\n")) as Array<{ kind: string }>).map(
+        (item) => item.kind,
+      ),
+    ).toEqual(["suggestion"]);
   });
 
   it("exits 0 with a message on stderr for a missing path", async () => {

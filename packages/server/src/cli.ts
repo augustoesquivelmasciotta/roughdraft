@@ -1048,7 +1048,9 @@ function printHelp(log: (message: string) => void) {
   log("  changes <path>     List what changed in a document since a baseline");
   log("  mode <path> [<m>]  Show or set a document's editing mode");
   log("  reply <path>       Reply to a comment in a document");
-  log("  unanswered [path]  List reviewer comments no agent has answered");
+  log(
+    "  unanswered [path]  List reviewer comments, suggestions and ticks no agent has answered",
+  );
   log("  mcp                Start the experimental stdio MCP server");
   log("  doctor [path]      Diagnose setup or validate Markdown");
   log("  help agent         Print the agent setup prompt");
@@ -1434,23 +1436,45 @@ function printCommandHelp(
   if (command === "unanswered") {
     log("Usage:");
     log(
-      "  roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...]",
+      "  roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...] [--state-dir <dir>]",
     );
     log("");
-    log("Lists the comments a reviewer wrote that no agent has answered. The");
-    log('reviewer is "user" by default (--reviewer changes that), and so is a');
-    log("comment with no author; every other author is an agent, whatever its");
+    log("Lists what a reviewer did that no agent has answered: comments,");
+    log("replies, suggestion edits ({++ ++}, {-- --}, {~~ ~> ~~}) and boxes");
+    log('they ticked. The reviewer is "user" by default (--reviewer changes');
+    log("that), and so is an entry with no author; every other author is an");
     log(
-      "label (AI, agent, claude...). A thread that is not resolved is listed once,",
+      "agent, whatever its label (AI, agent, claude...). A thread that is not",
     );
     log(
-      "through its newest reviewer comment or reply, when no agent entry comes after",
+      "resolved is listed once, through its newest reviewer comment, reply or",
     );
     log(
-      "it. Files are read straight from disk: no server is started or needed. A",
+      "suggestion, when no agent entry comes after it. A suggestion waits until an",
     );
-    log("directory is scanned recursively for .md files (default: the current");
-    log("directory). Always exits 0.");
+    log(
+      "agent replies to it (re=<id>) or it is resolved, accepted or rejected.",
+    );
+    log(
+      "A tick is a `- [ ]` item the reviewer checked in the browser: the server",
+    );
+    log(
+      "records it when the browser saves, since markdown keeps no author or time",
+    );
+    log(
+      "for it. It waits while the item is still checked and no agent entry newer",
+    );
+    log(
+      "than the tick sits in the item (its line plus nested lines); boxes checked",
+    );
+    log(
+      "in the file that were never recorded are not listed. Files and ticks are",
+    );
+    log(
+      "read straight from disk: no server is started or needed. A directory is",
+    );
+    log("scanned recursively for .md files (default: the current directory).");
+    log("Always exits 0.");
     log("");
     log("Flags:");
     log(
@@ -1458,10 +1482,17 @@ function printCommandHelp(
     );
     log('                       replaces the default "user"');
     log(
-      "  --older-than <min>   Only comments written at least this many minutes ago",
+      "  --older-than <min>   Only entries written or ticked at least this many minutes ago",
     );
     log(
-      "  --json               Print an array of {path, id, kind, author, at, ageMinutes, anchor, text}",
+      "  --state-dir <dir>    Where the server keeps its state (ticks are read from",
+    );
+    log("                       <dir>/ticks); default ~/.roughdraft/state");
+    log(
+      "  --json               Print an array of {path, id, kind, author, at, ageMinutes, anchor, text};",
+    );
+    log(
+      '                       kind is "comment", "reply", "suggestion" or "tick"',
     );
     return;
   }
@@ -3912,7 +3943,7 @@ async function runMode(
 }
 
 const UNANSWERED_USAGE =
-  "Usage: roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...]";
+  "Usage: roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--reviewer <name>...] [--state-dir <dir>]";
 
 function formatAge(minutes: number | null): string {
   if (minutes === null) return "age unknown";
@@ -3930,6 +3961,7 @@ function runUnanswered(
   let olderThan: number | undefined;
   const reviewers: string[] = [];
   const targets: string[] = [];
+  let stateDir: string | undefined;
 
   try {
     for (let index = 0; index < args.length; index += 1) {
@@ -3963,6 +3995,14 @@ function runUnanswered(
         if (arg === "--reviewer") index += 1;
         if (!value.trim()) throw new Error("--reviewer needs a name.");
         reviewers.push(value.trim());
+      } else if (arg === "--state-dir" || arg.startsWith("--state-dir=")) {
+        const value =
+          arg === "--state-dir"
+            ? takeFlagValue(args, index, arg).value
+            : arg.slice("--state-dir=".length);
+        if (arg === "--state-dir") index += 1;
+        if (!value.trim()) throw new Error("--state-dir needs a directory.");
+        stateDir = path.resolve(deps.cwd, value);
       } else if (arg.startsWith("-") && arg.length > 1) {
         throw new Error(`Unknown flag: ${arg}`);
       } else {
@@ -3981,6 +4021,7 @@ function runUnanswered(
   const { comments, problems } = scanUnanswered(resolved, {
     olderThanMinutes: olderThan,
     reviewers,
+    stateDir,
   });
   for (const problem of problems) deps.error(problem);
 
