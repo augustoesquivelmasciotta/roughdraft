@@ -432,7 +432,7 @@ describe("a player's states", () => {
     expect(player.querySelector(VIDEO)).toBe(video);
   });
 
-  it("asks for metadata and the first frame, and does not block fullscreen", () => {
+  it("asks for metadata and the first frame, and swaps the native fullscreen control for ours", () => {
     const video = createVideoPlayer(placement).querySelector(
       "video",
     ) as HTMLVideoElement;
@@ -440,7 +440,7 @@ describe("a player's states", () => {
     expect(video.preload).toBe("metadata");
     expect(video.src).toContain("#t=0.001");
     expect(video.controls).toBe(true);
-    expect(video.hasAttribute("controlslist")).toBe(false);
+    expect(video.getAttribute("controlslist")).toContain("nofullscreen");
     expect(video.hasAttribute("disablepictureinpicture")).toBe(false);
   });
 
@@ -569,5 +569,272 @@ describe("players survive editing around them", () => {
     editor.commands.insertContentAt(editor.state.doc.content.size - 1, " end");
 
     expect(element.querySelector(VIDEO)).toBe(before);
+  });
+});
+
+describe("expanded (full screen) players", () => {
+  const placement = { src: "/a.mp4", markdownSrc: "a.mp4", label: "a.mp4" };
+  const TOGGLE = '[data-testid="video-fullscreen-toggle"]';
+  const OVERLAY = '[data-testid="video-fullscreen-overlay"]';
+
+  function readyPlayer() {
+    const player = createVideoPlayer(placement);
+    document.body.append(player);
+    const video = player.querySelector(VIDEO) as HTMLVideoElement;
+    Object.defineProperty(video, "videoWidth", { value: 640 });
+    Object.defineProperty(video, "videoHeight", { value: 360 });
+    video.dispatchEvent(new Event("loadedmetadata"));
+    return {
+      player,
+      video,
+      toggle: player.querySelector(TOGGLE) as HTMLButtonElement,
+    };
+  }
+
+  const overlay = () => document.querySelector(OVERLAY);
+
+  it("hides the native fullscreen control and offers its own button once ready", () => {
+    const player = createVideoPlayer(placement);
+    document.body.append(player);
+    const video = player.querySelector(VIDEO) as HTMLVideoElement;
+    expect(video.getAttribute("controlslist")).toContain("nofullscreen");
+    expect(video.controls).toBe(true);
+    expect(player.querySelector(TOGGLE)).toBeNull();
+
+    Object.defineProperty(video, "videoWidth", { value: 640 });
+    Object.defineProperty(video, "videoHeight", { value: 360 });
+    video.dispatchEvent(new Event("loadedmetadata"));
+
+    const toggle = player.querySelector(TOGGLE) as HTMLButtonElement;
+    expect(toggle.tagName).toBe("BUTTON");
+    expect(toggle.type).toBe("button");
+    expect(toggle.getAttribute("aria-label")).toBe("Full screen");
+  });
+
+  it("gives no button to a video that cannot play", () => {
+    const player = createVideoPlayer(placement);
+    document.body.append(player);
+    const video = player.querySelector(VIDEO) as HTMLVideoElement;
+    video.dispatchEvent(new Event("loadedmetadata"));
+    expect(player.querySelector(TOGGLE)).toBeNull();
+    expect(player.dataset.state).toBe("error");
+  });
+
+  it("builds the overlay on click and removes it on the second click", () => {
+    const { player, video, toggle } = readyPlayer();
+
+    toggle.click();
+    const open = overlay() as HTMLElement;
+    expect(open).not.toBeNull();
+    expect(open.parentElement).toBe(document.body);
+    expect(open.contains(video)).toBe(true);
+    expect(open.contains(toggle)).toBe(true);
+    expect(player.contains(video)).toBe(false);
+    expect(player.dataset.expanded).toBe("true");
+    expect(toggle.getAttribute("aria-label")).toBe("Exit full screen");
+    expect(document.querySelectorAll(TOGGLE)).toHaveLength(1);
+
+    toggle.click();
+    expect(overlay()).toBeNull();
+    expect(player.firstElementChild).toBe(video);
+    expect(player.contains(toggle)).toBe(true);
+    expect(player.dataset.expanded).toBeUndefined();
+    expect(toggle.getAttribute("aria-label")).toBe("Full screen");
+    expect(document.activeElement).toBe(toggle);
+  });
+
+  it("shows the overlay when requestFullscreen never settles", () => {
+    const request = vi.fn(() => new Promise<void>(() => {}));
+    Object.defineProperty(HTMLElement.prototype, "requestFullscreen", {
+      value: request,
+      configurable: true,
+    });
+    try {
+      const { toggle } = readyPlayer();
+      toggle.click();
+      expect(request).toHaveBeenCalledWith({ navigationUI: "hide" });
+      expect(overlay()).not.toBeNull();
+    } finally {
+      delete (HTMLElement.prototype as { requestFullscreen?: unknown })
+        .requestFullscreen;
+    }
+  });
+
+  it("shows the overlay when requestFullscreen rejects or throws", async () => {
+    for (const request of [
+      () => Promise.reject(new Error("not granted")),
+      () => {
+        throw new Error("refused");
+      },
+    ]) {
+      Object.defineProperty(HTMLElement.prototype, "requestFullscreen", {
+        value: request,
+        configurable: true,
+      });
+      const { toggle } = readyPlayer();
+      toggle.click();
+      await Promise.resolve();
+      expect(overlay()).not.toBeNull();
+      toggle.click();
+      expect(overlay()).toBeNull();
+    }
+    delete (HTMLElement.prototype as { requestFullscreen?: unknown })
+      .requestFullscreen;
+  });
+
+  it("closes on Esc, and the other keys do not reach the page", () => {
+    const { player, video, toggle } = readyPlayer();
+    const pageKeys = vi.fn();
+    document.body.addEventListener("keydown", pageKeys);
+    toggle.click();
+
+    video.dispatchEvent(
+      new KeyboardEvent("keydown", { key: " ", bubbles: true }),
+    );
+    expect(overlay()).not.toBeNull();
+
+    video.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(overlay()).toBeNull();
+    expect(player.contains(video)).toBe(true);
+    expect(pageKeys).not.toHaveBeenCalledWith(
+      expect.objectContaining({ key: "Escape" }),
+    );
+    document.body.removeEventListener("keydown", pageKeys);
+  });
+
+  it("toggles with f from the player, and with a double click on the picture", () => {
+    const { video } = readyPlayer();
+
+    video.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", bubbles: true }),
+    );
+    expect(overlay()).not.toBeNull();
+    video.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", bubbles: true }),
+    );
+    expect(overlay()).toBeNull();
+
+    video.getBoundingClientRect = () => new DOMRect(0, 0, 640, 360);
+    const doubleClick = (clientY: number) =>
+      video.dispatchEvent(
+        new MouseEvent("dblclick", { bubbles: true, clientY }),
+      );
+    // On the native control bar a double click is the control's own.
+    doubleClick(340);
+    expect(overlay()).toBeNull();
+    doubleClick(100);
+    expect(overlay()).not.toBeNull();
+    doubleClick(100);
+    expect(overlay()).toBeNull();
+  });
+
+  it("keeps the same video element, its time and its play state across enter and exit", () => {
+    const { video, toggle } = readyPlayer();
+    video.currentTime = 1.5;
+    Object.defineProperty(video, "paused", { value: true });
+
+    toggle.click();
+    expect(overlay()?.querySelector(VIDEO)).toBe(video);
+    expect(video.currentTime).toBe(1.5);
+    expect(video.paused).toBe(true);
+
+    toggle.click();
+    expect(video.currentTime).toBe(1.5);
+    expect(video.paused).toBe(true);
+  });
+
+  it("resumes a video the browser paused while it was moved", () => {
+    const { video, toggle } = readyPlayer();
+    const play = vi.fn(() => Promise.resolve());
+    video.play = play;
+    let paused = false;
+    Object.defineProperty(video, "paused", { get: () => paused });
+    // The browser pauses it as it is moved.
+    const original = HTMLElement.prototype.append;
+    HTMLElement.prototype.append = function (...nodes: (Node | string)[]) {
+      paused = true;
+      return original.apply(this, nodes);
+    };
+    try {
+      toggle.click();
+    } finally {
+      HTMLElement.prototype.append = original;
+    }
+    expect(play).toHaveBeenCalled();
+  });
+
+  it("leaves real fullscreen by closing the overlay, and exits it on close", () => {
+    const { toggle } = readyPlayer();
+    toggle.click();
+    const open = overlay();
+
+    let current: Element | null = open;
+    Object.defineProperty(document, "fullscreenElement", {
+      get: () => current,
+      configurable: true,
+    });
+    const exit = vi.fn(() => Promise.resolve());
+    document.exitFullscreen = exit;
+    try {
+      document.dispatchEvent(new Event("fullscreenchange"));
+      expect(overlay()).not.toBeNull();
+
+      current = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+      expect(overlay()).toBeNull();
+      expect(exit).not.toHaveBeenCalled();
+
+      current = null;
+      toggle.click();
+      current = overlay();
+      toggle.click();
+      expect(exit).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (document as { fullscreenElement?: unknown }).fullscreenElement;
+    }
+  });
+
+  it("works in the player of a <details> preview", () => {
+    const root = document.createElement("div");
+    root.innerHTML =
+      '<p><a href="/x.mp4" data-markdown-src="x.mp4">x clip</a></p>';
+    document.body.append(root);
+    attachVideoPlayers(root);
+    const video = root.querySelector(VIDEO) as HTMLVideoElement;
+    Object.defineProperty(video, "videoWidth", { value: 640 });
+    Object.defineProperty(video, "videoHeight", { value: 360 });
+    video.dispatchEvent(new Event("loadedmetadata"));
+
+    (root.querySelector(TOGGLE) as HTMLButtonElement).click();
+    expect(overlay()).not.toBeNull();
+    overlay()?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "f", bubbles: true }),
+    );
+    expect(overlay()).toBeNull();
+    expect(root.querySelector(VIDEO)).toBe(video);
+  });
+
+  it("is not a document change: the editor and its markdown are untouched", () => {
+    const source = "# T\n\n![Demo](clips/demo.mp4)\n";
+    const { editor, state, element } = openDocument(source);
+    const video = element.querySelector(VIDEO) as HTMLVideoElement;
+    Object.defineProperty(video, "videoWidth", { value: 640 });
+    Object.defineProperty(video, "videoHeight", { value: 360 });
+    video.dispatchEvent(new Event("loadedmetadata"));
+    const before = JSON.stringify(editor.getJSON());
+    const updates = vi.fn();
+    editor.on("update", updates);
+
+    const toggle = element.querySelector(TOGGLE) as HTMLButtonElement;
+    toggle.click();
+    expect(overlay()).not.toBeNull();
+    toggle.click();
+
+    expect(updates).not.toHaveBeenCalled();
+    expect(JSON.stringify(editor.getJSON())).toBe(before);
+    expect(save(editor, new Map(), state)).toBe(source);
+    expect(element.querySelectorAll(PLAYER)).toHaveLength(1);
   });
 });

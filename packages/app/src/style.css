@@ -608,7 +608,7 @@
      caption (also inside the read-only preview of a <details> block). It never
      grows past the content column and keeps the video's own aspect ratio. */
   .rd-video-player {
-    @apply my-4 block max-w-full;
+    @apply relative my-4 block w-fit max-w-full;
   }
 
   .rd-video-player video {
@@ -617,9 +617,47 @@
 
   /* Until the metadata is known the box is 16:9, so the page does not jump
      when the real size arrives. */
+  .rd-video-player[data-state="loading"] {
+    @apply w-full;
+  }
+
   .rd-video-player[data-state="loading"] video {
     @apply w-full;
     aspect-ratio: 16 / 9;
+  }
+
+  /* The expand button: top-right, shown on hover and keyboard focus (always on
+     touch screens). */
+  .rd-video-expand {
+    @apply absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-lg bg-black/60 text-white opacity-0 transition-opacity hover:bg-black/80;
+  }
+
+  .rd-video-player:hover .rd-video-expand,
+  .rd-video-player:focus-within .rd-video-expand,
+  .rd-video-expand:focus-visible {
+    @apply opacity-100;
+  }
+
+  @media (hover: none) {
+    .rd-video-expand {
+      @apply opacity-100;
+    }
+  }
+
+  /* Expanded mode: the video and its button move into this overlay, which
+     covers the whole window above the editor toolbar and everything else. */
+  .rd-video-overlay {
+    @apply fixed inset-0 flex items-center justify-center bg-black;
+    z-index: 2147483000;
+  }
+
+  .rd-video-overlay video {
+    @apply block h-full w-full bg-black;
+    object-fit: contain;
+  }
+
+  .rd-video-overlay .rd-video-expand {
+    @apply opacity-100;
   }
 
   .rd-video-message {

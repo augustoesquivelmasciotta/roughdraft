@@ -44,10 +44,12 @@ export async function expectRealPlayback(page: Page, index = 0) {
     await video.evaluate((el) => (el as HTMLVideoElement).error),
   ).toBeNull();
 
-  // Fullscreen is not blocked: no controlsList, nothing in the page's policy
-  // (no sandboxing frame, no Permissions-Policy) forbids it, and the browser
-  // grants it after a user gesture.
-  expect(await video.getAttribute("controlslist")).toBeNull();
+  // Fullscreen is not blocked by the page: nothing in its policy (no
+  // sandboxing frame, no Permissions-Policy) forbids it, and the browser grants
+  // it after a user gesture. The native button is hidden on purpose (our own
+  // expand button replaces it, see inline-video-fullscreen.spec.ts), but the
+  // API on the element still works.
+  expect(await video.getAttribute("controlslist")).toBe("nofullscreen");
   expect(await page.evaluate(() => document.fullscreenEnabled)).toBe(true);
   await video.evaluate((el) => (el as HTMLVideoElement).pause());
   await video.click({ position: { x: 20, y: 20 } });

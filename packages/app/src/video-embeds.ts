@@ -134,11 +134,216 @@ async function isMissing(src: string): Promise<boolean> {
   }
 }
 
+/** Class on the full-window overlay an expanded player moves into. */
+export const VIDEO_OVERLAY_CLASS = "rd-video-overlay";
+
+const EXPAND_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
+const COLLAPSE_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>';
+
+/** Height of the native control bar: a double click there is not ours. */
+const CONTROL_BAR_HEIGHT = 48;
+
+interface FullscreenController {
+  /** Adds the toggle to the player. Called once the video is ready. */
+  mount(): void;
+  /** Leaves expanded mode and removes the toggle (the player failed). */
+  dispose(): void;
+}
+
+/**
+ * Expanded mode for one player. The Fullscreen API is not enough: in some
+ * hosts (an embedded Chromium tab) `requestFullscreen()` never settles, so the
+ * native button does nothing. Expanding always shows a full-window overlay
+ * first, by moving the `<video>` (and the toggle) into it synchronously, which
+ * keeps playback; the real Fullscreen API is only asked for on top of that,
+ * never awaited. The player's own DOM is outside the document model
+ * (a widget decoration, or the preview of a `<details>` block), so none of this
+ * is a document change.
+ */
+function createFullscreenController(
+  wrapper: HTMLElement,
+  video: HTMLVideoElement,
+): FullscreenController {
+  let button: HTMLButtonElement | null = null;
+  let overlay: HTMLElement | null = null;
+  let realFullscreen = false;
+
+  // The native fullscreen control is the dead button; ours replaces it.
+  video.setAttribute("controlslist", "nofullscreen");
+
+  const setLabel = (expanded: boolean) => {
+    if (!button) return;
+    const label = expanded ? "Exit full screen" : "Full screen";
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.setAttribute("aria-pressed", String(expanded));
+    button.innerHTML = expanded ? COLLAPSE_ICON : EXPAND_ICON;
+  };
+
+  const keepPlaying = (wasPlaying: boolean) => {
+    // Moving a media element can pause it in some browsers.
+    if (wasPlaying && video.paused) video.play().catch(() => {});
+  };
+
+  const trapFocus = (event: FocusEvent) => {
+    if (
+      overlay &&
+      event.target instanceof Node &&
+      !overlay.contains(event.target)
+    ) {
+      video.focus({ preventScroll: true });
+    }
+  };
+
+  const onDocumentKeydown = (event: KeyboardEvent) => {
+    if (!overlay) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      collapse();
+    }
+  };
+
+  const onFullscreenChange = () => {
+    if (!overlay) return;
+    if (document.fullscreenElement === overlay) {
+      realFullscreen = true;
+    } else if (realFullscreen) {
+      // Left real fullscreen (the browser consumes Esc there).
+      collapse();
+    }
+  };
+
+  const onKeydown = (event: KeyboardEvent) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "f" || event.key === "F") {
+      event.preventDefault();
+      event.stopPropagation();
+      toggle();
+    } else if (event.key === "Tab" && overlay && button) {
+      // Keep Tab inside the overlay: the video and the toggle.
+      const active = document.activeElement;
+      const goToButton = !event.shiftKey ? active === video : active !== button;
+      event.preventDefault();
+      (goToButton ? button : video).focus();
+    }
+  };
+
+  const onDoubleClick = (event: MouseEvent) => {
+    const rect = video.getBoundingClientRect();
+    if (video.controls && event.clientY > rect.bottom - CONTROL_BAR_HEIGHT) {
+      return;
+    }
+    event.preventDefault();
+    toggle();
+  };
+
+  function expand() {
+    if (overlay || !button) return;
+    const wasPlaying = !video.paused;
+    const rect = wrapper.getBoundingClientRect();
+
+    // The wrapper keeps its size so the page does not jump while it is empty.
+    wrapper.style.width = `${rect.width}px`;
+    wrapper.style.height = `${rect.height}px`;
+    wrapper.dataset.expanded = "true";
+
+    overlay = document.createElement("div");
+    overlay.className = VIDEO_OVERLAY_CLASS;
+    overlay.dataset.testid = "video-fullscreen-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute(
+      "aria-label",
+      video.getAttribute("aria-label") ?? "Video",
+    );
+    overlay.append(video, button);
+    document.body.append(overlay);
+    overlay.addEventListener("keydown", onKeydown);
+    document.addEventListener("keydown", onDocumentKeydown, true);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("focusin", trapFocus);
+    setLabel(true);
+    keepPlaying(wasPlaying);
+    video.focus({ preventScroll: true });
+
+    // Real fullscreen is a bonus: it may resolve, reject or never settle.
+    realFullscreen = false;
+    try {
+      const request = overlay.requestFullscreen?.({ navigationUI: "hide" });
+      if (request) void request.catch(() => {});
+    } catch {
+      // Refused synchronously: the overlay is already showing.
+    }
+  }
+
+  function collapse() {
+    if (!overlay) return;
+    const wasPlaying = !video.paused;
+    const closing = overlay;
+    overlay = null;
+    realFullscreen = false;
+    document.removeEventListener("keydown", onDocumentKeydown, true);
+    document.removeEventListener("fullscreenchange", onFullscreenChange);
+    document.removeEventListener("focusin", trapFocus);
+    if (document.fullscreenElement) {
+      try {
+        void document.exitFullscreen()?.catch(() => {});
+      } catch {
+        // Nothing to leave.
+      }
+    }
+    if (wrapper.isConnected && video.isConnected) {
+      wrapper.prepend(video);
+      if (button) wrapper.append(button);
+    }
+    closing.remove();
+    wrapper.style.removeProperty("width");
+    wrapper.style.removeProperty("height");
+    delete wrapper.dataset.expanded;
+    setLabel(false);
+    keepPlaying(wasPlaying);
+    button?.focus({ preventScroll: true });
+  }
+
+  function toggle() {
+    if (overlay) collapse();
+    else expand();
+  }
+
+  video.addEventListener("dblclick", onDoubleClick);
+  wrapper.addEventListener("keydown", onKeydown);
+
+  return {
+    mount() {
+      if (button) return;
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "rd-video-expand";
+      button.dataset.testid = "video-fullscreen-toggle";
+      setLabel(false);
+      button.addEventListener("click", toggle);
+      wrapper.append(button);
+    },
+    dispose() {
+      if (overlay) collapse();
+      button?.remove();
+      button = null;
+      video.removeEventListener("dblclick", onDoubleClick);
+      wrapper.removeEventListener("keydown", onKeydown);
+    },
+  };
+}
+
 /**
  * A native `<video controls>` player. It keeps a 16:9 box until the
  * metadata is known (no jump), shows the first frame, and turns a missing
  * file or an undecodable one (HEVC in a browser without it, a track the
- * browser skips) into a message with the link to the file.
+ * browser skips) into a message with the link to the file. A ready player has
+ * an expand button (and `f`, and a double click) that always works, see
+ * `createFullscreenController`.
  */
 export function createVideoPlayer(
   placement: Pick<VideoPlacement, "src" | "markdownSrc" | "label">,
@@ -156,25 +361,29 @@ export function createVideoPlayer(
   video.preload = "metadata";
   video.playsInline = true;
   video.setAttribute("aria-label", placement.label);
+  const fullscreen = createFullscreenController(wrapper, video);
 
   video.addEventListener("loadedmetadata", () => {
     // A file that opens but has no picture the browser can decode would show
     // a black box.
     if (video.videoWidth === 0 || video.videoHeight === 0) {
+      fullscreen.dispose();
       showMessage(wrapper, video, placement, "unsupported");
       return;
     }
     wrapper.dataset.state = "ready";
+    fullscreen.mount();
   });
   video.addEventListener("error", () => {
-    void isMissing(placement.src).then((missing) =>
+    void isMissing(placement.src).then((missing) => {
+      fullscreen.dispose();
       showMessage(
         wrapper,
         video,
         placement,
         missing ? "missing" : "unsupported",
-      ),
-    );
+      );
+    });
   });
 
   video.src = withFirstFrame(placement.src);
