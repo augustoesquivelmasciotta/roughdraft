@@ -291,6 +291,7 @@ test.describe("stale writes", () => {
 
   test("keeps conflict banner and save status stack from overlapping", async ({
     page,
+    request,
   }) => {
     await page.route("**/api/markdown-file/version**", (route) =>
       route.abort(),
@@ -302,11 +303,21 @@ test.describe("stale writes", () => {
       "# Layout conflict\n\nOriginal body.\n",
     );
 
+    const watches: Promise<unknown>[] = [];
     for (const viewport of [
       { width: 1280, height: 720 },
       { width: 390, height: 844 },
     ]) {
       fs.writeFileSync(filePath, "# Layout conflict\n\nOriginal body.\n");
+      // A waiting agent puts the Done button in the status stack, which is
+      // what the conflict banner must not cover.
+      const watch = request.post("/api/review-events/watch", {
+        data: {
+          projectPath: projectDir,
+          path: "layout-conflict.md",
+          timeoutSeconds: 10,
+        },
+      });
       await page.setViewportSize(viewport);
       await openMarkdownFile(page, filePath, "code");
       await expect(codeEditor(page)).toContainText("Original body.");
@@ -340,6 +351,8 @@ test.describe("stale writes", () => {
       expect(intersects).toBe(false);
       await page.getByTestId("file-conflict-action-reload").click();
       await expect(conflictNotice).toBeHidden();
+      watches.push(watch.catch(() => undefined));
     }
+    await Promise.all(watches);
   });
 });

@@ -19,6 +19,8 @@ Before finalizing test work, check that the tests are:
 - Predictive: passing tests justify confidence in production behavior.
 - Inspiring: the suite increases confidence instead of creating noise or avoidance.
 
+Tests, screenshots and demo recordings never open windows on the user's screen: Playwright runs headless (headed only with the opt-in `ROUGHDRAFT_E2E_HEADED=1`, stating the reason first) and the test servers run with `ROUGHDRAFT_NO_OPEN=1`.
+
 Prefer the fastest test that remains predictive. Escalate to integration or e2e coverage when the boundary itself is the behavior under test, and make any meaningful tradeoff explicit in the final summary.
 
 `docs/solutions/` contains documented solutions to past problems, organized by category with YAML frontmatter (`module`, `tags`, `problem_type`). It is relevant context when implementing, debugging, or choosing tests in documented areas.

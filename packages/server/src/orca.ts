@@ -445,6 +445,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Stands in for the Orca CLI when `ROUGHDRAFT_ORCA=0`: every call fails at
+ * once, so a server told to stay out of Orca (the e2e servers, for one) never
+ * lists, focuses or closes the user's real Orca tabs.
+ */
+export const orcaDisabledCommand: RunOrcaCommand = async () => ({
+  exitCode: null,
+  stdout: "",
+  stderr: "",
+  error: "Orca is disabled (ROUGHDRAFT_ORCA=0)",
+});
+
 /** Runs the Orca CLI without a shell, capturing its output. Never throws. */
 export const runOrcaCommand: RunOrcaCommand = (command, args, { timeoutMs }) =>
   new Promise((resolve) => {

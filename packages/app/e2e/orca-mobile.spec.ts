@@ -195,7 +195,7 @@ test.describe("Orca mobile", () => {
       ["# Handoff", "", "Ready for the agent.", ""].join("\n"),
     );
     pendingWatch = request.post("/api/review-events/watch", {
-      data: { projectPath: projectDir, path: "handoff.md", timeoutSeconds: 10 },
+      data: { projectPath: projectDir, path: "handoff.md", timeoutSeconds: 25 },
     });
     await openMarkdownFile(page, filePath);
     const phone = await orcaMobile(page);

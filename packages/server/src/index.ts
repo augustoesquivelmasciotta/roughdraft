@@ -24,6 +24,7 @@ import {
   isSameRoughdraftDocument,
   listOrcaTabWindows,
   openOrcaTab,
+  orcaDisabledCommand,
   type RunOrcaCommand,
   runOrcaCommand,
 } from "./orca.js";
@@ -508,7 +509,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       : null;
   const orca = options.orca ?? {
     command: process.env.ORCA_CLI_COMMAND?.trim() || "orca",
-    run: runOrcaCommand,
+    run:
+      process.env.ROUGHDRAFT_ORCA?.trim() === "0"
+        ? orcaDisabledCommand
+        : runOrcaCommand,
   };
   const app = express();
   const openRequestClients = new Set<OpenRequestClient>();

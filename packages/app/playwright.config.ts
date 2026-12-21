@@ -4,6 +4,15 @@ const appPort = Number(process.env.PLAYWRIGHT_APP_PORT ?? 4318);
 const apiPort = Number(process.env.API_PORT ?? 4317);
 const appUrl = `http://127.0.0.1:${appPort}`;
 
+// Tests never open windows on the user's screen (the user's rule, 2026-12-20).
+// A headed run is an explicit opt-in for local debugging only.
+const headed = process.env.ROUGHDRAFT_E2E_HEADED === "1";
+if (headed) {
+  console.warn(
+    "ROUGHDRAFT_E2E_HEADED=1: browsers open on screen (opt-in for local debugging only).",
+  );
+}
+
 export default defineConfig({
   testDir: "./e2e",
   timeout: 30_000,
@@ -15,16 +24,17 @@ export default defineConfig({
   use: {
     baseURL: appUrl,
     trace: "retain-on-failure",
+    headless: !headed,
   },
   projects: [
     {
       name: "chromium",
-      use: { ...devices["Desktop Chrome"] },
+      use: { ...devices["Desktop Chrome"], headless: !headed },
     },
   ],
   webServer: [
     {
-      command: `API_PORT=${apiPort} pnpm exec tsx e2e/start-api.ts`,
+      command: `API_PORT=${apiPort} ROUGHDRAFT_NO_OPEN=1 ROUGHDRAFT_ORCA=0 pnpm exec tsx e2e/start-api.ts`,
       port: apiPort,
       reuseExistingServer: !process.env.CI,
       stdout: "pipe",

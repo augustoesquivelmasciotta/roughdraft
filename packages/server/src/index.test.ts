@@ -1275,6 +1275,28 @@ describe("createApp", () => {
       expect(response.status).toBe(400);
       expect(orca.calls).toEqual([]);
     });
+
+    it("never runs the real Orca CLI when ROUGHDRAFT_ORCA=0", async () => {
+      // A stand-in CLI that leaves a mark if anything runs it.
+      const marker = path.join(homeDir, "orca-was-run");
+      const fakeCli = path.join(homeDir, "fake-orca.sh");
+      fs.writeFileSync(fakeCli, `#!/bin/sh\ntouch "${marker}"\n`);
+      fs.chmodSync(fakeCli, 0o755);
+      vi.stubEnv("ROUGHDRAFT_ORCA", "0");
+      vi.stubEnv("ORCA_CLI_COMMAND", fakeCli);
+      try {
+        const { app } = createApp({ homeDir, staticDirPath: projectDir });
+
+        const response = await request(app)
+          .post("/api/orca/close-tab")
+          .send({ url: pageUrl });
+
+        expect(response.body).toEqual({ closed: false });
+        expect(fs.existsSync(marker)).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
   });
 
   it("serves a local file of a project that lives under a dot directory", async () => {

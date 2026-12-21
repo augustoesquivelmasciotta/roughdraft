@@ -529,7 +529,7 @@ test.describe("CriticMarkup review flows", () => {
       data: {
         projectPath: projectDir,
         path: relativePath,
-        timeoutSeconds: 10,
+        timeoutSeconds: 25,
       },
     });
 

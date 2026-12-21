@@ -11,7 +11,12 @@ import { expectRealPlayback } from "./video-playback";
 
 // Playwright's bundled Chromium has no H.264, so MP4 is played in Google
 // Chrome. The tests skip when Chrome or ffmpeg's libx264 is not installed.
-test.use({ channel: "chrome" });
+// Chrome runs headless like every other spec (new headless mode plays H.264);
+// set ROUGHDRAFT_E2E_HEADED=1 only to watch it locally.
+test.use({
+  channel: "chrome",
+  headless: process.env.ROUGHDRAFT_E2E_HEADED !== "1",
+});
 
 const realExample =
   "/Users/augus/Documents/Áreas/super-productivity-fork/revisiones/section-drag-nesting/demo.mp4";
