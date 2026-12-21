@@ -3298,6 +3298,56 @@ describe("cli", () => {
       expect(test.getLastOpenedUrl()).toBe(payload.url);
     });
 
+    it("adds an HTML page with its backend and lists it as html", async () => {
+      const test = createTestDependencies();
+      const page = write("review.html");
+      const backend = "http://127.0.0.1:21112/?t=abc";
+
+      expect(
+        await runCli(
+          ["tabs", "add", page, "--backend", backend, "--json"],
+          test.deps,
+        ),
+      ).toBe(0);
+      const { url } = JSON.parse(test.logs[0] ?? "{}") as { url: string };
+      await pollWindow(portOf(test.deps.env), windowIdFromUrl(url), [page]);
+
+      test.logs.length = 0;
+      expect(await runCli(["tabs", "--json"], test.deps)).toBe(0);
+      expect(JSON.parse(test.logs.join("\n"))).toMatchObject({
+        windows: [{ tabs: [{ path: page, kind: "html" }] }],
+      });
+      expect(test.errors).toEqual([]);
+    });
+
+    it("warns when a page that calls /api/ is added with no backend", async () => {
+      const test = createTestDependencies();
+      const page = write("review.html");
+      fs.writeFileSync(page, "<script>fetch('/api/answer')</script>");
+
+      expect(await runCli(["tabs", "add", page], test.deps)).toBe(0);
+      expect(test.errors.join("\n")).toContain("--backend");
+    });
+
+    it("refuses other file types, and --backend on markdown", async () => {
+      const test = createTestDependencies();
+      const text = write("notes.txt");
+      const markdown = write("a.md");
+
+      expect(await runCli(["tabs", "add", text], test.deps)).toBe(1);
+      expect(test.errors).toEqual([
+        `Roughdraft tabs take .md or .html files: ${text}`,
+      ]);
+      test.errors.length = 0;
+      expect(
+        await runCli(
+          ["tabs", "add", markdown, "--backend", "http://127.0.0.1:9/"],
+          test.deps,
+        ),
+      ).not.toBe(0);
+      expect(test.errors.join("\n")).toContain("--backend needs an .html");
+    });
+
     it("reports that Roughdraft is not running for tabs", async () => {
       const test = createTestDependencies();
 

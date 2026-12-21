@@ -4,10 +4,13 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { tabDocumentKind } from "./tab-pages.js";
 
 export interface TabDocumentMetadata {
   path: string;
-  /** The first H1, or null when the file has none or cannot be read. */
+  /** The server an HTML page is framed from; absent when Roughdraft serves it. */
+  backend?: string;
+  /** The first H1 (an HTML page's `<title>`), or null when the file has none or cannot be read. */
   title: string | null;
   /** Front matter or the review batch gives it severity blocking. */
   blocking: boolean;
@@ -79,6 +82,23 @@ export function extractDocumentTitle(markdown: string): string | null {
   return null;
 }
 
+const HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+};
+
+export function extractHtmlTitle(html: string): string | null {
+  const title = /<title[^>]*>([\s\S]*?)<\/title>/i
+    .exec(html)?.[1]
+    ?.replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => HTML_ENTITIES[name] ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return title || null;
+}
+
 export function hasBlockingFrontMatter(markdown: string) {
   const frontMatter = FRONT_MATTER.exec(markdown.replace(/^﻿/, ""))?.[1];
   return /^severity:[ \t]*["']?blocking["']?[ \t]*$/im.test(frontMatter ?? "");
@@ -116,29 +136,35 @@ export function readBlockingLedgerPaths(ledgerPath: string): Set<string> {
 export function describeTabDocuments(
   paths: string[],
   ledgerPath: string,
+  backendFor: (documentPath: string) => string | null = () => null,
 ): TabDocumentMetadata[] {
   const blockingPaths = readBlockingLedgerPaths(ledgerPath);
   return paths.map((documentPath) => {
     const blocking = blockingPaths.has(path.resolve(documentPath));
+    const kind = tabDocumentKind(documentPath) ?? "markdown";
+    const backend = kind === "html" ? backendFor(documentPath) : null;
+    const described = {
+      path: documentPath,
+      ...(backend ? { backend } : {}),
+    };
     try {
-      if (
-        !path.isAbsolute(documentPath) ||
-        !documentPath.toLowerCase().endsWith(".md")
-      ) {
-        return { path: documentPath, title: null, blocking };
+      if (!path.isAbsolute(documentPath) || !tabDocumentKind(documentPath)) {
+        return { ...described, title: null, blocking };
       }
       const stats = fs.statSync(documentPath);
       if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) {
-        return { path: documentPath, title: null, blocking };
+        return { ...described, title: null, blocking };
       }
-      const markdown = fs.readFileSync(documentPath, "utf8");
-      return {
-        path: documentPath,
-        title: extractDocumentTitle(markdown),
-        blocking: blocking || hasBlockingFrontMatter(markdown),
-      };
+      const content = fs.readFileSync(documentPath, "utf8");
+      return kind === "html"
+        ? { ...described, title: extractHtmlTitle(content), blocking }
+        : {
+            ...described,
+            title: extractDocumentTitle(content),
+            blocking: blocking || hasBlockingFrontMatter(content),
+          };
     } catch {
-      return { path: documentPath, title: null, blocking };
+      return { ...described, title: null, blocking };
     }
   });
 }

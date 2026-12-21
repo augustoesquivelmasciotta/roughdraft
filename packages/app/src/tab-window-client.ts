@@ -61,6 +61,8 @@ export async function pollTabWindow(
 /** What the document list shows about a tab beyond what the window knows. */
 export interface TabDocumentMetadata {
   path: string;
+  /** The server an HTML page is framed from; absent when Roughdraft serves it. */
+  backend?: string;
   title: string | null;
   blocking: boolean;
 }

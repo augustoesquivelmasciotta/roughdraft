@@ -14,6 +14,7 @@ import {
 import {
   getDocumentFileTitle,
   isBlockingTitle,
+  isHtmlDocument,
   readTabPanelOpen,
   writeTabPanelOpen,
 } from "./tab-panel";
@@ -117,6 +118,26 @@ export function buildTabFrameUrl(
   return `/?${params.toString()}`;
 }
 
+// An HTML page's own server is another origin, so its frame may keep that
+// origin (storage, same-origin requests). A page Roughdraft serves would share
+// Roughdraft's origin, so it gets an opaque one. Neither may navigate the window.
+const HTML_SANDBOX =
+  "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+
+/** Null until the server has said where an HTML page loads from. */
+export function buildHtmlFrame(
+  path: string,
+  metadata: TabDocumentMetadata | undefined,
+) {
+  if (!metadata) return null;
+  return metadata.backend
+    ? { src: metadata.backend, sandbox: `${HTML_SANDBOX} allow-same-origin` }
+    : {
+        src: `/api/tab-page?${new URLSearchParams({ path })}`,
+        sandbox: HTML_SANDBOX,
+      };
+}
+
 function nextUnfinishedPath(tabs: TabEntry[], fromPath: string | null) {
   if (tabs.length === 0) return null;
   const start = Math.max(
@@ -140,8 +161,11 @@ function isTabPanelShortcut(event: KeyboardEvent, apple: boolean) {
   );
 }
 
-/** Titles and blocking marks, asked again whenever the set of tabs changes. */
-function useTabMetadata(paths: string[]) {
+/**
+ * Titles, blocking marks and HTML pages' servers, asked again whenever the set
+ * of tabs changes or `revision` moves (an HTML page may have a new server).
+ */
+function useTabMetadata(paths: string[], revision: number) {
   const [metadata, setMetadata] = useState<Record<string, TabDocumentMetadata>>(
     {},
   );
@@ -149,6 +173,7 @@ function useTabMetadata(paths: string[]) {
 
   useEffect(() => {
     if (!pathsKey) return;
+    void revision;
     let cancelled = false;
     fetchTabMetadata(pathsKey.split("\n"))
       .then((documents) => {
@@ -164,7 +189,7 @@ function useTabMetadata(paths: string[]) {
     return () => {
       cancelled = true;
     };
-  }, [pathsKey]);
+  }, [pathsKey, revision]);
 
   return metadata;
 }
@@ -194,7 +219,11 @@ export function TabWindow() {
   );
   const [apple] = useState(() => isApplePlatform(window.navigator.platform));
   const panelShortcut = apple ? "⌘⇧E" : "Ctrl+Shift+E";
-  const metadata = useTabMetadata(tabs.map((tab) => tab.path));
+  const [revision, setRevision] = useState(0);
+  const metadata = useTabMetadata(
+    tabs.map((tab) => tab.path),
+    revision,
+  );
   const panelItems = tabs.map((tab) => {
     const title = metadata[tab.path]?.title ?? getDocumentFileTitle(tab.path);
     return {
@@ -311,6 +340,7 @@ export function TabWindow() {
         } else if (command.type === "focus") {
           if (tabsRef.current.some((tab) => tab.path === command.path)) {
             activate(command.path);
+            if (isHtmlDocument(command.path)) setRevision((value) => value + 1);
           }
         } else if (command.type === "close") {
           if (tabsRef.current.some((tab) => tab.path === command.path)) {
@@ -518,26 +548,44 @@ export function TabWindow() {
           ) : null}
           {tabs
             .filter((tab) => activated.includes(tab.path))
-            .map((tab) => (
-              <iframe
-                key={tab.path}
-                data-testid={`tab-window-frame-${tab.path}`}
-                title={getPathLeaf(tab.path) ?? tab.path}
-                src={buildTabFrameUrl(tab.path, tab.label, tab.since)}
-                // Keys pressed in a document stay in its frame.
-                onLoad={(event) =>
-                  event.currentTarget.contentWindow?.addEventListener(
-                    "keydown",
-                    handleShortcut,
-                    { capture: true },
-                  )
-                }
-                className={cn(
-                  "absolute inset-0 size-full border-0",
-                  tab.path !== activePath && "hidden",
-                )}
-              />
-            ))}
+            .map((tab) => {
+              const title = getPathLeaf(tab.path) ?? tab.path;
+              const className = cn(
+                "absolute inset-0 size-full border-0",
+                tab.path !== activePath && "hidden",
+              );
+              if (isHtmlDocument(tab.path)) {
+                const frame = buildHtmlFrame(tab.path, metadata[tab.path]);
+                return frame ? (
+                  <iframe
+                    key={`${tab.path}\n${frame.src}`}
+                    data-testid={`tab-window-frame-${tab.path}`}
+                    title={title}
+                    src={frame.src}
+                    sandbox={frame.sandbox}
+                    allow="clipboard-read; clipboard-write"
+                    className={cn(className, "bg-white")}
+                  />
+                ) : null;
+              }
+              return (
+                <iframe
+                  key={tab.path}
+                  data-testid={`tab-window-frame-${tab.path}`}
+                  title={title}
+                  src={buildTabFrameUrl(tab.path, tab.label, tab.since)}
+                  // Keys pressed in a document stay in its frame.
+                  onLoad={(event) =>
+                    event.currentTarget.contentWindow?.addEventListener(
+                      "keydown",
+                      handleShortcut,
+                      { capture: true },
+                    )
+                  }
+                  className={className}
+                />
+              );
+            })}
         </div>
       </div>
     </main>

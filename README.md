@@ -48,6 +48,8 @@ There is one Roughdraft server, and every command reuses it, whatever directory 
 
 When several servers do exist (one started by an older version, say), `watch`, `open`, `changes`, `mode` and `tabs add` use the one that has the document open in a tab, and the managed one when none does. `--state-file` and `--state-dir` (or `ROUGHDRAFT_STATE_FILE` and `ROUGHDRAFT_STATE_DIR`) are an explicit choice of server and skip that lookup. `reply` and `unanswered` read and write the Markdown file directly and use no server.
 
+`roughdraft tabs add page.html` shows an HTML review page as a tab beside the Markdown documents. It has no comment layer: comments, suggestions and `unanswered` are Markdown only. A page whose buttons call its own `/api/...` needs that server running; pass the URL it printed with `--backend <url>` and the tab loads straight from it, so the page behaves as when opened directly (drafts it keeps in the browser are kept per window, apart from those of a directly opened tab). Without `--backend`, Roughdraft serves the file in a sandbox with no network access; files next to it (images, scripts) are not served.
+
 Open a specific markdown file:
 
 ```bash

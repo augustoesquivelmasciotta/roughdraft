@@ -9,7 +9,7 @@ const HOLDER_FOLDERS = new Set(["revisiones", ".context"]);
 
 export function getDocumentFileTitle(path: string) {
   const leaf = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
-  return leaf.replace(/(?<=.)\.(md|markdown)$/i, "");
+  return leaf.replace(/(?<=.)\.(md|markdown|html)$/i, "");
 }
 
 /**
@@ -23,6 +23,10 @@ export function getDocumentProjectLabel(path: string) {
     -1,
   );
   return (holder > 0 ? folders[holder - 1] : folders.at(-1)) ?? "";
+}
+
+export function isHtmlDocument(path: string) {
+  return /\.html$/i.test(path);
 }
 
 export function isBlockingTitle(title: string) {

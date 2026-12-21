@@ -36,6 +36,7 @@ import {
   ReviewWatchServerChangedError,
   waitForReviewEvents,
 } from "./review-watch.js";
+import { parseTabBackendUrl, tabDocumentKind } from "./tab-pages.js";
 import { scanUnanswered, type UnansweredComment } from "./unanswered.js";
 import { resolveUpdateStatus, type UpdateStatus } from "./update-status.js";
 
@@ -209,6 +210,7 @@ interface ParsedCli {
 
 interface ParsedCommandOptions {
   all: boolean;
+  backend?: string;
   batchWindowSeconds: number;
   batchWindowExplicit: boolean;
   afterSequence?: number;
@@ -352,6 +354,7 @@ function parseCommandOptions(
     allowSince?: boolean;
     allowWatch?: boolean;
     allowWindow?: boolean;
+    allowBackend?: boolean;
   },
 ): ParsedCommandOptions {
   const parsed: ParsedCommandOptions = {
@@ -449,6 +452,18 @@ function parseCommandOptions(
         index = next.nextIndex;
       } else {
         parsed.window = arg.slice("--window=".length);
+      }
+      continue;
+    }
+
+    if (arg === "--backend" || arg.startsWith("--backend=")) {
+      if (!options.allowBackend) throw new Error(`Unknown flag: --backend`);
+      if (arg === "--backend") {
+        const next = takeFlagValue(args, index, arg);
+        parsed.backend = next.value;
+        index = next.nextIndex;
+      } else {
+        parsed.backend = arg.slice("--backend=".length);
       }
       continue;
     }
@@ -1339,7 +1354,7 @@ function printCommandHelp(
     log("Usage:");
     log("  roughdraft tabs [--json]");
     log(
-      "  roughdraft tabs add <path> [--label <text>] [--since <x>] [--window <id>] [--json]",
+      "  roughdraft tabs add <path> [--label <text>] [--since <x>] [--backend <url>] [--window <id>] [--json]",
     );
     log("  roughdraft tabs focus <path> [--window <id>] [--json]");
     log("  roughdraft tabs close <path> [--window <id>] [--json]");
@@ -1362,9 +1377,28 @@ function printCommandHelp(
     );
     log("  release      Opens the next batch now: the queue joins the window");
     log("");
+    log(
+      "A tab is a .md file or an .html page. An HTML tab has no comment layer:",
+    );
+    log(
+      "comments, suggestions and `unanswered` are for markdown only. A page whose",
+    );
+    log(
+      "buttons call /api/... needs its own server running: pass its URL with",
+    );
+    log(
+      "--backend and the tab loads from it, so the page works as when opened",
+    );
+    log(
+      "directly. Without it Roughdraft shows the file in a sandbox with no network.",
+    );
+    log("");
     log("Flags:");
     log(
       "  --window <id>        Act in this window (default: the newest live one)",
+    );
+    log(
+      "  --backend <url>      For add with .html: the URL the page's server printed",
     );
     log("  --label <text>       Session label for add");
     log(
@@ -2025,19 +2059,29 @@ async function sendOpenRequestToExistingWindow(
   }
 }
 
-function resolveTargetPath(inputPath: string): ResolvedTargetPath {
+/** `tabs` also takes an HTML page; every other command reads markdown only. */
+function resolveTargetPath(
+  inputPath: string,
+  { tab = false }: { tab?: boolean } = {},
+): ResolvedTargetPath {
   const resolvedPath = path.resolve(inputPath);
-  const looksLikeMarkdownFile = resolvedPath.toLowerCase().endsWith(".md");
+  const kind = tabDocumentKind(resolvedPath);
+  const accepted = tab ? kind !== null : kind === "markdown";
+  const refusal = tab
+    ? `Roughdraft tabs take .md or .html files: ${resolvedPath}`
+    : `Roughdraft can only open .md files: ${resolvedPath}${
+        kind === "html" ? " (show an HTML page with `roughdraft tabs add`)" : ""
+      }`;
 
   try {
     const stat = fs.statSync(resolvedPath);
     if (stat.isDirectory()) {
-      throw new Error(`Roughdraft can only open .md files: ${resolvedPath}`);
+      throw new Error(refusal);
     }
 
     if (stat.isFile()) {
-      if (!looksLikeMarkdownFile) {
-        throw new Error(`Roughdraft can only open .md files: ${resolvedPath}`);
+      if (!accepted) {
+        throw new Error(refusal);
       }
 
       return {
@@ -2046,10 +2090,7 @@ function resolveTargetPath(inputPath: string): ResolvedTargetPath {
       };
     }
   } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.startsWith("Roughdraft can only open")
-    ) {
+    if (error instanceof Error && error.message === refusal) {
       throw error;
     }
 
@@ -3239,6 +3280,8 @@ interface TabOpenResultPayload {
   status: string;
   releaseAt?: string;
   windowId?: string;
+  /** Set for HTML pages: whether the tab loads from the page's own server. */
+  hasBackend?: boolean;
 }
 
 interface TabOpenResponsePayload {
@@ -3502,6 +3545,7 @@ async function runTabs(
       allowOpen: true,
       allowSince: true,
       allowWindow: true,
+      allowBackend: true,
     });
   } catch (error) {
     deps.error(error instanceof Error ? error.message : "Invalid usage.");
@@ -3542,7 +3586,12 @@ async function runTabs(
       windows?: Array<{
         id: string;
         live?: boolean;
-        tabs: Array<{ path: string; done: boolean; openThreads: number }>;
+        tabs: Array<{
+          path: string;
+          kind?: string;
+          done: boolean;
+          openThreads: number;
+        }>;
       }>;
       queue?: {
         items: Array<{ path: string }>;
@@ -3570,7 +3619,7 @@ async function runTabs(
       deps.log(`Window ${window.id}`);
       for (const tab of window.tabs) {
         deps.log(
-          `  ${tab.path}${tab.done ? " (done)" : ""}${tab.openThreads > 0 ? ` (${tab.openThreads} open threads)` : ""}`,
+          `  ${tab.path}${tab.kind === "html" ? " (html)" : ""}${tab.done ? " (done)" : ""}${tab.openThreads > 0 ? ` (${tab.openThreads} open threads)` : ""}`,
         );
       }
     }
@@ -3644,9 +3693,13 @@ async function runTabs(
     deps.error(TABS_USAGE);
     return USAGE_ERROR;
   }
+  if (options.backend !== undefined && action !== "add") {
+    deps.error("--backend only goes with `tabs add`.");
+    return USAGE_ERROR;
+  }
   let target: ResolvedTargetPath;
   try {
-    target = resolveTargetPath(operands[0] ?? "");
+    target = resolveTargetPath(operands[0] ?? "", { tab: true });
   } catch (error) {
     deps.error(error instanceof Error ? error.message : "Invalid path.");
     return 1;
@@ -3658,10 +3711,22 @@ async function runTabs(
       documentPath: target.openPath,
     });
     const baseUrl = buildPublicBaseUrl(ensured.server.port);
+    const isHtml = tabDocumentKind(target.openPath) === "html";
+    let backend: string | null = null;
+    if (options.backend !== undefined) {
+      backend = parseTabBackendUrl(options.backend, ensured.server.port);
+      if (!isHtml || !backend) {
+        deps.error(
+          "--backend needs an .html page and the local http URL its own server printed.",
+        );
+        return USAGE_ERROR;
+      }
+    }
     const payload = await postTabsApi(deps, baseUrl, "/api/tabs/open", {
       tabs: [
         {
           path: target.openPath,
+          ...(backend ? { backend } : {}),
           ...(options.label?.trim() ? { label: options.label.trim() } : {}),
           ...(options.since?.trim() ? { since: options.since.trim() } : {}),
         },
@@ -3685,6 +3750,23 @@ async function runTabs(
         if (!(error instanceof OrcaTabRequiredError)) throw error;
         deps.error(error.message);
         return 1;
+      }
+    }
+    if (isHtml) {
+      const hasBackend = payload.results[0]?.hasBackend;
+      if (hasBackend === undefined) {
+        deps.error(
+          "This Roughdraft server is too old to show HTML pages: restart it.",
+        );
+        return 1;
+      }
+      if (
+        !hasBackend &&
+        fs.readFileSync(target.openPath, "utf8").includes("/api/")
+      ) {
+        deps.error(
+          "This page calls /api/ and has no server: its buttons will not work. Start the page's own server and run `tabs add` again with --backend <its URL>.",
+        );
       }
     }
     const status = payload.results[0]?.status ?? "added";

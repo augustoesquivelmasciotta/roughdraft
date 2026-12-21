@@ -38,6 +38,12 @@ import {
   writeReviewStatus,
 } from "./review-status.js";
 import {
+  parseTabBackendUrl,
+  STATIC_TAB_PAGE_CSP,
+  TabPageStore,
+  tabDocumentKind,
+} from "./tab-pages.js";
+import {
   type OpenTabWindow,
   type OrcaTargetSnapshot,
   type TabState,
@@ -527,6 +533,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     path.join(stateDir, "document-modes"),
   );
   const tickStore = TickStore.forStateDir(stateDir);
+  const tabPages = new TabPageStore(stateDir);
   const remoteSessions = new Map<string, RemoteSession>();
 
   const publicOrigin = `http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`;
@@ -1767,8 +1774,34 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
             path.join(homeDir, ".batch-queue", "review-batch"),
           "ledger.json",
         ),
+        (documentPath) => tabPages.backendFor(documentPath),
       ),
     });
+  });
+
+  // An HTML tab with no server of its own. The CSP sandbox gives the page an
+  // opaque origin and no network, even when its URL is opened on its own.
+  app.get("/api/tab-page", (req, res) => {
+    const requested = typeof req.query.path === "string" ? req.query.path : "";
+    let html: Buffer;
+    try {
+      if (
+        !path.isAbsolute(requested) ||
+        tabDocumentKind(requested) !== "html"
+      ) {
+        throw new Error("not an HTML page");
+      }
+      html = fs.readFileSync(requested);
+    } catch {
+      res.status(404).json({ error: "HTML page not found" });
+      return;
+    }
+    res.set({
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": STATIC_TAB_PAGE_CSP,
+      "Cache-Control": "no-store",
+    });
+    res.send(html);
   });
 
   app.post("/api/tabs/open", async (req, res) => {
@@ -1804,6 +1837,34 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       res.status(400).json({ error: "tabs needs at least one path" });
       return;
     }
+    const backends: [string, string][] = [];
+    for (const raw of body.tabs as { path?: unknown; backend?: unknown }[]) {
+      if (typeof raw?.path !== "string" || !raw.path.trim()) continue;
+      const tabPath = raw.path.trim();
+      const kind = tabDocumentKind(tabPath);
+      if (!kind) {
+        res
+          .status(400)
+          .json({ error: `Tabs take .md or .html files: ${tabPath}` });
+        return;
+      }
+      if (raw.backend === undefined) continue;
+      const backend =
+        typeof raw.backend === "string"
+          ? parseTabBackendUrl(raw.backend, port)
+          : null;
+      if (kind !== "html" || !backend) {
+        res.status(400).json({
+          error: "backend needs an .html tab and a local http URL",
+        });
+        return;
+      }
+      backends.push([tabPath, backend]);
+    }
+    for (const [tabPath, backend] of backends) {
+      tabPages.setBackend(tabPath, backend);
+    }
+
     const orcaTarget = readOrcaTarget(body.orcaTarget);
     // Why: a caller in an Orca worktree only sees the tabs of that worktree.
     // A live window anywhere else (another worktree, a chat pane, Chrome)
@@ -1860,7 +1921,16 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
         opened = false;
       }
     }
-    res.json(opened === undefined ? response : { ...response, opened });
+    const results = response.results.map((result) =>
+      tabDocumentKind(result.path) === "html"
+        ? { ...result, hasBackend: tabPages.backendFor(result.path) !== null }
+        : result,
+    );
+    res.json({
+      ...response,
+      results,
+      ...(opened === undefined ? {} : { opened }),
+    });
   });
 
   app.post("/api/tabs/focus", (req, res) => {
@@ -1887,7 +1957,21 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   });
 
   app.get("/api/tabs", (_req, res) => {
-    res.json(tabWindows.list());
+    const listing = tabWindows.list();
+    const withKind = <T extends { path: string }>(tab: T) => ({
+      ...tab,
+      kind: tabDocumentKind(tab.path) ?? "markdown",
+    });
+    res.json({
+      windows: listing.windows.map((window) => ({
+        ...window,
+        tabs: window.tabs.map(withKind),
+      })),
+      queue: {
+        ...listing.queue,
+        items: listing.queue.items.map(withKind),
+      },
+    });
   });
 
   // --- Static files & SPA fallback ---
