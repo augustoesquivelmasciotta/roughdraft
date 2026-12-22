@@ -1,11 +1,9 @@
 import type { Editor } from "@tiptap/react";
 import { useEditorState } from "@tiptap/react";
-import type { ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Bold,
-  Code2,
   Check,
+  Code2,
   ExternalLink,
   Italic,
   Link2,
@@ -16,6 +14,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import type { ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getAddCommentShortcutLabel,
   matchesAddCommentShortcut,
@@ -25,6 +25,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "./components/ui/tooltip";
+import { classifyLinkTarget, openLinkInSplit, wantsNewTab } from "./link-split";
 import { toHtml } from "./markdown";
 import type { StorageBackend } from "./storage";
 
@@ -96,6 +97,21 @@ function toTestIdSegment(value: string) {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
+}
+
+function findScrollParent(element: Element) {
+  let current = element.parentElement;
+  while (current) {
+    const { overflowY } = getComputedStyle(current);
+    if (
+      (overflowY === "auto" || overflowY === "scroll") &&
+      current.scrollHeight > current.clientHeight
+    ) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
 }
 
 function getElementFromDomNode(node: Node | null) {
@@ -458,6 +474,56 @@ export function EditorContextMenu({
     });
   }, [backend, editor, openExistingLinkPopover, resolveLinkUrl]);
 
+  // What a click on a link in the document does. A plain click shows the
+  // page in the split view; Cmd/Ctrl/Shift or a middle click opens a new tab;
+  // Alt+click edits the link (as does the link button in the selection menu).
+  const followLink = useCallback(
+    (
+      anchor: HTMLAnchorElement,
+      event: {
+        button: number;
+        metaKey: boolean;
+        ctrlKey: boolean;
+        shiftKey: boolean;
+      },
+    ) => {
+      if (anchor.hasAttribute("data-markdown-embed")) return false;
+      const rawHref =
+        anchor.getAttribute("data-markdown-src") ||
+        anchor.getAttribute("href") ||
+        "";
+      const target = resolveEditableLinkTarget(
+        rawHref,
+        backend,
+        resolveLinkUrl,
+        anchor.href,
+      );
+      const action = classifyLinkTarget(target, window.location.href);
+      if (action.kind === "none") return false;
+      if (action.kind === "external" || wantsNewTab(event)) {
+        window.open(action.url, "_blank", "noopener,noreferrer");
+        return true;
+      }
+      // The document gets narrower and its text reflows; keep the clicked
+      // link at the same height on screen so the reader keeps their place.
+      const topBefore = anchor.getBoundingClientRect().top;
+      openLinkInSplit({
+        url: action.url,
+        label: anchor.textContent?.trim() ?? "",
+      });
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const scroller = findScrollParent(anchor);
+          const drift = anchor.getBoundingClientRect().top - topBefore;
+          if (scroller && drift) scroller.scrollTop += drift;
+          anchor.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        }),
+      );
+      return true;
+    },
+    [backend, resolveLinkUrl],
+  );
+
   const applyLink = useCallback(
     (nextValue: string) => {
       if (!editor) return;
@@ -661,7 +727,29 @@ export function EditorContextMenu({
         }
 
         event.preventDefault();
-        openExistingLinkPopover(anchor);
+        if (event.button > 1) return;
+        if (!event.altKey && followLink(anchor, event)) {
+          setLinkPopoverState(null);
+          return;
+        }
+        if (event.button === 0) openExistingLinkPopover(anchor);
+      }}
+      onClickCapture={(event) => {
+        // Links are handled on mousedown; never let the browser follow them too.
+        const anchor = getElementFromDomNode(event.target as Node)?.closest(
+          "a[href]",
+        );
+        if (anchor && containerRef.current?.contains(anchor)) {
+          event.preventDefault();
+        }
+      }}
+      onAuxClick={(event) => {
+        const anchor = getElementFromDomNode(event.target as Node)?.closest(
+          "a[href]",
+        );
+        if (anchor && containerRef.current?.contains(anchor)) {
+          event.preventDefault();
+        }
       }}
       onContextMenu={(event) => {
         event.preventDefault();

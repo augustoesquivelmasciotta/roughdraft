@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { appendRoughdraftReply } from "../../rfm/src/index";
 import type { OutsideReplies } from "../src/live-replies";
+import { linkSplitStore } from "../src/link-split";
 import {
   type DocumentSaveController,
   type ManualSaveResult,
@@ -833,7 +834,7 @@ describe("PageCard editor integration", () => {
     ).toBe("file://diagram.png");
   });
 
-  it("opens local markdown document links through Roughdraft from the link popover", async () => {
+  it("opens local markdown document links through Roughdraft from the link popover (Alt+click)", async () => {
     window.history.replaceState(
       null,
       "",
@@ -862,7 +863,11 @@ describe("PageCard editor integration", () => {
 
     await act(async () => {
       link?.dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+          altKey: true,
+        }),
       );
     });
     await flushAnimationFrame();
@@ -907,7 +912,39 @@ describe("PageCard editor integration", () => {
     expect(queryByTestId(rendered.container, "link-url-input")).toBeNull();
   });
 
-  it("opens the link edit popover without focusing the URL input when clicking link text", async () => {
+  it("shows a plain-clicked link in the split view instead of the edit popover", async () => {
+    linkSplitStore.close();
+    const rendered = await renderPageCard({
+      page: {
+        id: "doc-link-click-split-1",
+        title: "Doc Link Click Split 1",
+        content: "[linked](https://example.com)",
+      },
+      interactionMode: "editing",
+      selected: true,
+    });
+
+    const link = rendered.container.querySelector(
+      'a[href="https://example.com"]',
+    );
+    expect(link).not.toBeNull();
+
+    await act(async () => {
+      link?.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+      );
+    });
+    await flushAnimationFrame();
+
+    expect(linkSplitStore.get()).toEqual({
+      url: "https://example.com/",
+      label: "linked",
+    });
+    expect(queryByTestId(rendered.container, "link-url-input")).toBeNull();
+    linkSplitStore.close();
+  });
+
+  it("opens the link edit popover without focusing the URL input when Alt+clicking link text", async () => {
     const rendered = await renderPageCard({
       page: {
         id: "doc-link-click-popover-1",
@@ -925,7 +962,11 @@ describe("PageCard editor integration", () => {
 
     await act(async () => {
       link?.dispatchEvent(
-        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+        new MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+          altKey: true,
+        }),
       );
     });
     await flushAnimationFrame();

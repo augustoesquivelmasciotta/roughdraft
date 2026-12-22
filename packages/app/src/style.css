@@ -1187,6 +1187,31 @@ div.document-media {
   }
 }
 
+/*
+ * Link split view open: the document has about half the window, but the
+ * layout still follows the window's width (the document is not re-rendered,
+ * so unsent comments survive). Tighten the margins and the comment rail so
+ * the text keeps a readable width.
+ */
+@media (min-width: 900px) {
+  html[data-link-split="open"] .review-layout-grid {
+    --review-rail-width: 13rem;
+    column-gap: 1rem;
+  }
+}
+
+html[data-link-split="open"] div.document-wide,
+html[data-link-split="open"] div.document-media {
+  padding-inline: 0.5rem;
+}
+
+html[data-link-split="open"]
+  [data-testid="link-split-document"]
+  > main
+  > .overflow-y-auto {
+  padding-inline: 1rem;
+}
+
 .review-layout-grid.review-layout-grid--animating {
   transition: transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
   will-change: transform;

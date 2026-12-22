@@ -11,6 +11,7 @@ import {
 import express, { type Express, type Request, type Response } from "express";
 import { resolveDocumentBaseline } from "./document-baseline.js";
 import { DocumentModeStore, isDocumentMode } from "./document-mode.js";
+import { checkLinkFrame, isFramableUrl } from "./link-frame.js";
 import {
   hasNonLoopbackHost,
   isLoopbackHost,
@@ -29,7 +30,6 @@ import {
   runOrcaCommand,
 } from "./orca.js";
 import { detectNewReviewerComments } from "./review-comments.js";
-import { TickStore } from "./ticks.js";
 import { ReviewEventQueue } from "./review-events.js";
 import { ReviewRoundStore } from "./review-round.js";
 import {
@@ -37,6 +37,7 @@ import {
   reviewSuccessStatus,
   writeReviewStatus,
 } from "./review-status.js";
+import { describeTabDocuments, MAX_METADATA_PATHS } from "./tab-metadata.js";
 import {
   parseTabBackendUrl,
   STATIC_TAB_PAGE_CSP,
@@ -49,7 +50,7 @@ import {
   type TabState,
   TabWindowRegistry,
 } from "./tab-windows.js";
-import { describeTabDocuments, MAX_METADATA_PATHS } from "./tab-metadata.js";
+import { TickStore } from "./ticks.js";
 import { resolveUpdateStatus } from "./update-status.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1333,6 +1334,23 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   // Orca browser tabs ignore window.close(), so the "Close window" button
   // asks for its tab to be closed here. Only this machine may ask, and only
   // for a Roughdraft document URL.
+  // The link split view asks whether a page allows being framed before it
+  // shows it, so a refusing site gets a clear fallback instead of a grey box.
+  app.get("/api/link-frame", async (req, res) => {
+    const url = typeof req.query.url === "string" ? req.query.url.trim() : "";
+    if (!isFramableUrl(url)) {
+      res.status(400).json({ error: "url must be an http(s) URL" });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ error: "Only this computer can check links" });
+      return;
+    }
+    const origin =
+      typeof req.query.origin === "string" ? req.query.origin : null;
+    res.json(await checkLinkFrame(url, origin));
+  });
+
   app.post("/api/orca/close-tab", async (req, res) => {
     const pageUrl =
       typeof req.body?.url === "string" ? req.body.url.trim() : "";
