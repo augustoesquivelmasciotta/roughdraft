@@ -36,6 +36,11 @@ const MODIFIER_MASKS: Record<Modifier, number> = {
 // about one page pixel per dip.
 const TOUCH_RADIUS_CSS_PX = 14;
 
+// ProseMirror writes its own selection back to the page 20 ms after it gets
+// focus. A finger never taps twice that fast, but this driver does, and the
+// write-back then undid the second tap.
+const TAP_SETTLE_MS = 50;
+
 interface TapPoint {
   x: number;
   y: number;
@@ -169,6 +174,12 @@ export async function orcaMobile(page: Page) {
         clickCount: 1,
       });
     }
+    // A timer in the page, not here: it is set after ProseMirror's shorter one,
+    // so it always fires after it, however slow the page is.
+    await page.evaluate(
+      (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+      TAP_SETTLE_MS,
+    );
   }
 
   return {

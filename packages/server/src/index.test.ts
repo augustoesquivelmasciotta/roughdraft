@@ -20,6 +20,7 @@ describe("createApp", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });
   });
@@ -530,7 +531,16 @@ describe("createApp", () => {
   it("writes an error status file when the document cannot be saved", async () => {
     const filePath = path.join(projectDir, "foo.md");
     fs.writeFileSync(filePath, "# Foo\n");
-    fs.chmodSync(filePath, 0o444);
+    // Not chmod: root ignores file permissions, so the save would succeed.
+    const writeFileSync = fs.writeFileSync;
+    vi.spyOn(fs, "writeFileSync").mockImplementation((target, ...rest) => {
+      if (target === filePath) {
+        throw Object.assign(new Error("EACCES: permission denied"), {
+          code: "EACCES",
+        });
+      }
+      writeFileSync(target, ...rest);
+    });
     const { app } = createApp({ homeDir, staticDirPath: projectDir });
 
     const response = await request(app).post("/api/review-events").send({

@@ -148,6 +148,16 @@ async function selectText(editor: Editor, text: string) {
   await flushReact();
 }
 
+/**
+ * A new comment's thread renders once its anchor is measured, two animation
+ * frames after the click: one asks for the measurement, the next one takes it.
+ * Fake timers installed before that would freeze the frames.
+ */
+async function flushCommentLayout() {
+  await flushAnimationFrame();
+  await flushAnimationFrame();
+}
+
 async function addCommentWithShortcut() {
   await flushAnimationFrame();
   const commentButton = queryByTestId<HTMLButtonElement>(
@@ -159,8 +169,7 @@ async function addCommentWithShortcut() {
       commentButton.dispatchEvent(new MouseEvent("click", { bubbles: true }));
       await Promise.resolve();
     });
-    await flushReact();
-    await flushReact();
+    await flushCommentLayout();
     return;
   }
 
@@ -180,8 +189,7 @@ async function addCommentWithShortcut() {
     );
     await Promise.resolve();
   });
-  await flushReact();
-  await flushReact();
+  await flushCommentLayout();
 }
 
 async function insertTextAtEnd(editor: Editor, text: string) {
