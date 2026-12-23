@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
+import { scanUnanswered } from "../../server/src/unanswered";
 import {
   appendInCodeEditor,
   codeEditor,
@@ -338,5 +339,36 @@ test.describe("markdown round-trips", () => {
     logE2eEvent("markdown-roundtrip.save-default-prevented", {
       file: "prevent-default.md",
     });
+  });
+
+  test("ticks a numbered checkbox item without splitting it, and the server reads the tick", async ({
+    page,
+  }) => {
+    const original = [
+      "# Numbered boxes",
+      "",
+      "- [ ] 1. First card",
+      "- [ ] 2. Second card",
+      "",
+      "  - [ ] 3. Nested card",
+      "- [ ] **4.** Bold card",
+      "",
+    ].join("\n");
+    const filePath = writeProjectFile(projectDir, "boxes.md", original);
+
+    await openMarkdownFile(page, filePath, "rich-text");
+    const boxes = richTextEditor(page).locator('input[type="checkbox"]');
+    await expect(boxes).toHaveCount(4);
+    await boxes.nth(1).click();
+    await boxes.nth(2).click();
+
+    await expect
+      .poll(() => readProjectFile(projectDir, "boxes.md"))
+      .toBe(original.replace("[ ] 2.", "[x] 2.").replace("[ ] 3.", "[x] 3."));
+    const { comments } = scanUnanswered([filePath]);
+    expect(comments).toMatchObject([
+      { kind: "tick", anchor: "2. Second card" },
+      { kind: "tick", anchor: "3. Nested card" },
+    ]);
   });
 });

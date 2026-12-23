@@ -1,5 +1,11 @@
 import { tables, taskListItems } from "@joplin/turndown-plugin-gfm";
-import { Marked, marked, type TokenizerObject } from "marked";
+import {
+  Marked,
+  marked,
+  Tokenizer,
+  type TokenizerObject,
+  type Tokens,
+} from "marked";
 import TurndownService from "turndown";
 import { parseDetailsSource } from "./details-source";
 import {
@@ -538,12 +544,37 @@ export function createMarkedRenderer(options?: MarkdownOptions) {
 const doubleTildeDelPattern =
   /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
+const taskItemNumberPattern = /^(\d{1,9})([.)])(?=\s|$)/;
+
 /**
  * Only `~~text~~` is strikethrough. GFM in marked also accepts single tildes,
  * which made saves rewrite "~57% (~100h)" as strikethrough markup (ported
  * from peterhartree/roughdraft 1daf2f7, upstream PR #135).
  */
 export const markedTokenizer: TokenizerObject = {
+  list(src) {
+    // The inline text of the items is lexed later, from this queue.
+    const { inlineQueue } = this.lexer as unknown as { inlineQueue: unknown[] };
+    const queued = inlineQueue.length;
+    const list = Tokenizer.prototype.list.call(this, src);
+    const isNumbered = (item: Tokens.ListItem) =>
+      item.task && taskItemNumberPattern.test(item.text);
+    if (!list?.items.some(isNumbered)) return list;
+
+    // What follows a task box is paragraph text in GFM, but marked reads the
+    // number of `- [ ] 1. text` as an ordered list inside an empty item. Lex
+    // the items again with that number escaped. The first pass's queue is
+    // dropped, or its comments would be registered twice.
+    inlineQueue.length = queued;
+    for (const item of list.items) {
+      const text = isNumbered(item)
+        ? item.text.replace(taskItemNumberPattern, "$1\\$2")
+        : item.text;
+      this.lexer.state.top = false;
+      item.tokens = this.lexer.blockTokens(text, []);
+    }
+    return list;
+  },
   del(src) {
     const match = doubleTildeDelPattern.exec(src);
     if (!match) return undefined;
