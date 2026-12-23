@@ -413,9 +413,7 @@ export function serializeWithSourceSnapshot(options: {
     const serialized = piece.nodes
       .map((nodeIndex) => {
         const node = nodes[nodeIndex];
-        return node
-          ? { node, markdown: options.serializeNode(node).trim() }
-          : null;
+        return node ? { node, markdown: options.serializeNode(node) } : null;
       })
       .filter(
         (entry): entry is { node: JSONContent; markdown: string } =>

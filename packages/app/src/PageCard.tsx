@@ -54,6 +54,11 @@ import {
   criticChangeHighlightPluginKey,
   SUGGESTED_PARAGRAPH_SENTINEL,
 } from "./editor-extensions";
+import {
+  closedDetailsSummaryFor,
+  DETAILS_SUMMARY_NODE,
+  visibleAnchorRect,
+} from "./editor-details";
 import { revealFoldedContent } from "./editor-folding";
 import { shouldEscapeCloseReviewPanel } from "./escape-close";
 import { cn } from "./lib/utils";
@@ -368,6 +373,18 @@ function findCommentAnchorElement(editor: Editor | null, commentId: string) {
   );
 }
 
+function findChangeElement(editor: Editor | null, changeId: string) {
+  const elements = editor?.view.dom.querySelectorAll<HTMLElement>(
+    ".critic-change[data-critic-change-id]",
+  );
+
+  return (
+    [...(elements ?? [])].find(
+      (element) => element.dataset.criticChangeId === changeId,
+    ) ?? null
+  );
+}
+
 /**
  * Viewports where the review rail cannot sit beside the document, such as a
  * phone in Orca mobile or a narrow split pane. The selected thread opens in a
@@ -638,7 +655,7 @@ function getDocumentCriticChangeRailItems(
     const changeId = element.dataset.criticChangeId;
     if (!changeId) continue;
 
-    const rect = element.getBoundingClientRect();
+    const rect = visibleAnchorRect(element);
     const existing = anchors.get(changeId);
     const anchorTop = rect.top - editorRect.top;
     const anchorBottom = rect.bottom - editorRect.top;
@@ -1256,6 +1273,14 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
         handleKeyDown: (view, event) => {
           if (interactionModeRef.current !== "suggesting") return false;
 
+          if (
+            event.key === "Enter" &&
+            view.state.selection.$from.parent.type.name === DETAILS_SUMMARY_NODE
+          ) {
+            // A summary is one line: the details keymap moves to the body.
+            return false;
+          }
+
           if (event.key === "Enter") {
             event.preventDefault();
 
@@ -1691,6 +1716,35 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       }),
     );
   }, [editor, hoveredCommentId, selectedCommentId]);
+
+  // Opening or closing a details block or a section moves the suggestions
+  // below it without an edit.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: contentHeight only re-runs the measurement
+  useEffect(() => {
+    refreshCriticChanges();
+  }, [contentHeight, refreshCriticChanges]);
+
+  // Picking a thread whose highlight is inside a closed details block opens
+  // the block, so the reader sees what the thread is about.
+  useEffect(() => {
+    if (!editor) return;
+
+    const element = selectedChangeId
+      ? findChangeElement(editor, selectedChangeId)
+      : selectedCommentId
+        ? findCommentAnchorElement(
+            editor,
+            findAnchoredAncestorId(
+              editor,
+              selectedCommentId,
+              commentsRef.current,
+            ) ?? selectedCommentId,
+          )
+        : null;
+    if (element && closedDetailsSummaryFor(element)) {
+      revealFoldedContent(editor, element);
+    }
+  }, [editor, selectedChangeId, selectedCommentId]);
 
   useEffect(() => {
     if (!editor) return;
@@ -2444,14 +2498,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     if (target.kind === "suggestion") {
       setSelectedCommentId(null);
       setSelectedChangeId(target.rootId);
-      element =
-        [
-          ...(currentEditor?.view.dom.querySelectorAll<HTMLElement>(
-            ".critic-change[data-critic-change-id]",
-          ) ?? []),
-        ].find(
-          (candidate) => candidate.dataset.criticChangeId === target.rootId,
-        ) ?? null;
+      element = findChangeElement(currentEditor, target.rootId);
     } else {
       setSelectedChangeId(null);
       setSelectedCommentId(target.rootId);
@@ -2492,13 +2539,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       const changeId = selectedChangeIdRef.current;
       const commentId = selectedCommentIdRef.current;
       const anchor = changeId
-        ? ([
-            ...currentEditor.view.dom.querySelectorAll<HTMLElement>(
-              ".critic-change[data-critic-change-id]",
-            ),
-          ].find(
-            (candidate) => candidate.dataset.criticChangeId === changeId,
-          ) ?? null)
+        ? findChangeElement(currentEditor, changeId)
         : commentId
           ? findCommentAnchorElement(
               currentEditor,

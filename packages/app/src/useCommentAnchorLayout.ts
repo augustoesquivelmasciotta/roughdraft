@@ -5,6 +5,7 @@ import {
   groupCommentAnchorMeasurements,
   type CommentGroupAnchor,
 } from "./document-comments";
+import { visibleAnchorRect } from "./editor-details";
 
 interface CommentAnchorLayoutState {
   commentGroups: CommentGroupAnchor[];
@@ -53,7 +54,10 @@ export function useCommentAnchorLayout(editor: Editor | null, enabled = true) {
         ".comment-anchor[data-comment-ids]",
       );
       const measurements = getCommentAnchorMeasurements(
-        anchorElements,
+        [...anchorElements].map((element) => ({
+          dataset: element.dataset,
+          getBoundingClientRect: () => visibleAnchorRect(element),
+        })),
         editorRect.top,
         1,
       );

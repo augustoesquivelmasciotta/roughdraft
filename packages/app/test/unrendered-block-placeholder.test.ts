@@ -42,7 +42,6 @@ describe("raw block types", () => {
         "| `a \\| b` | either |",
         "",
         "<details><summary>More</summary>",
-        "",
         "Hidden text.",
         "",
         "</details>",

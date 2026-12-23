@@ -64,15 +64,15 @@ describe("CriticMarkup comments", () => {
       criticMarkdownHasReviewRail(
         [
           "<details>",
-          "<summary>Literal examples</summary>",
+          "<summary>Commented section</summary>",
           "",
-          '{==example==}{>>literal HTML comment example<<}{id="c60" by="AI" at="2026-05-24T18:50:00.000Z"}',
+          '{==example==}{>>a comment inside<<}{id="c60" by="AI" at="2026-05-24T18:50:00.000Z"}',
           "",
           "</details>",
           "",
         ].join("\n"),
       ),
-    ).toBe(false);
+    ).toBe(true);
 
     expect(
       criticMarkdownHasReviewRail(

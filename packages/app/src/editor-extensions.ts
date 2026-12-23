@@ -26,6 +26,12 @@ import StarterKit from "@tiptap/starter-kit";
 import DOMPurify from "dompurify";
 import { alertVariants } from "./components/ui/alert";
 import { ChangeHighlight } from "./editor-change-highlight";
+import {
+  Details,
+  DetailsContent,
+  DetailsSummary,
+  DocumentWithDetails,
+} from "./editor-details";
 import { SectionFolding } from "./editor-folding";
 import {
   decodeRawMarkdownBlock,
@@ -952,7 +958,8 @@ const MarkdownImage = Image.extend({
 });
 
 /**
- * Shows a raw markdown block (a `<details>` section, an indented code block
+ * Shows a raw markdown block (a `<details>` shape rich text cannot write back,
+ * an indented code block
  * after a list, a table with escaped pipes) as a sanitized, read-only
  * preview. `<details>` blocks become real collapsible sections. HTML
  * comments are source-only notes and stay hidden.
@@ -1250,7 +1257,7 @@ function releaseSelection(view: EditorView, refusedPos: number): void {
 }
 
 /**
- * Keeps a raw block (a <details> section, an escaped-pipe table, indented
+ * Keeps a raw block (a read-only <details> section, an escaped-pipe table, indented
  * code after a list, an HTML comment) from leaving the document through rich
  * text. Rich text cannot recreate these blocks, so Backspace or Delete on a
  * selected block, typing, cutting or pasting over a selection that includes
@@ -1333,7 +1340,7 @@ const RawMarkdownBlockGuard = Extension.create({
 export interface EditorExtensionOptions {
   /**
    * Turns a path written in the markdown into the URL the browser loads. The
-   * read-only preview of a `<details>` block needs it for its images and
+   * read-only preview of a raw block needs it for its images and
    * videos; the rest of the document gets resolved HTML from the parser.
    */
   resolveFileUrl?: (path: string) => string | null;
@@ -1344,7 +1351,9 @@ export function createEditorExtensions(
   options: EditorExtensionOptions = {},
 ) {
   return [
+    DocumentWithDetails,
     StarterKit.configure({
+      document: false,
       heading: {
         levels: [1, 2, 3, 4, 5, 6],
       },
@@ -1373,6 +1382,9 @@ export function createEditorExtensions(
     }),
     CommentRef,
     CriticChange,
+    Details,
+    DetailsSummary,
+    DetailsContent,
     RawMarkdownBlock.configure({ resolveFileUrl: options.resolveFileUrl }),
     RawMarkdownBlockGuard,
     MarkdownCodeBlock,

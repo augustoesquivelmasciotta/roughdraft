@@ -2,6 +2,7 @@ import { type Editor, Extension } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { type EditorState, Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
+import { revealDetailsAt } from "./editor-details";
 // The shared diff lives in rfm; the app takes the dependency-free file directly.
 import { diffTextBlocks } from "../../rfm/src/diff";
 
@@ -395,6 +396,7 @@ export function jumpToChange(editor: Editor, direction: 1 | -1): number | null {
 
   const target = getChangeHighlightState(editor)?.changes[index];
   if (target) {
+    revealDetailsAt(editor, target.pos + 1);
     try {
       const at = editor.view.domAtPos(
         Math.min(target.pos + 1, editor.state.doc.content.size),

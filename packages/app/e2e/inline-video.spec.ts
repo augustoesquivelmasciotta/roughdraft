@@ -285,8 +285,8 @@ test.describe("inline video", () => {
     const filePath = writeProjectFile(projectDir, "details.md", source);
 
     await openMarkdownFile(page, filePath);
-    const block = page.getByTestId("raw-markdown-block");
-    await block.locator("summary").click(); // selector-check-ignore
+    const block = page.getByTestId("details-block");
+    await block.getByTestId("details-summary").click();
     const players = block.locator('[data-testid="video-player-media"]');
     await expect(players).toHaveCount(2);
     for (let index = 0; index < 2; index += 1) {

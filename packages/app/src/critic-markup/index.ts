@@ -27,6 +27,12 @@ import {
   type CriticChangeDecision,
   type CriticChangeKind,
 } from "../editor-extensions";
+import { type DetailsSource, parseDetailsSource } from "../details-source";
+import {
+  DETAILS_CONTENT_NODE,
+  DETAILS_NODE,
+  DETAILS_SUMMARY_NODE,
+} from "../editor-details";
 import {
   appendYamlEndmatter,
   collapseBlankLines,
@@ -35,6 +41,7 @@ import {
   decodeRawMarkdownPlaceholders,
   type MarkdownOptions,
   markedTokenizer,
+  matchDetailsPlaceholder,
   mergeVideoEmbedCaptions,
   normalizeBlockSpacing,
   prependYamlFrontmatter,
@@ -53,6 +60,7 @@ import {
 import {
   buildSourceSnapshot,
   type MarkdownSourceSnapshot,
+  type SnapshotTokenInput,
   serializeWithSourceSnapshot,
 } from "./source-snapshot";
 
@@ -108,6 +116,8 @@ type ChangeMetadataFormat = "attributes" | "reference";
  */
 export interface CriticDocumentSource {
   snapshot: MarkdownSourceSnapshot | null;
+  /** The source of each editable `<details>` block, by its `sourceId`. */
+  details: Map<string, DetailsBlockSource>;
   /** Comments as they were when the file was read. */
   comments: Map<string, CriticComment>;
   changeFormats: Map<string, ChangeMetadataFormat>;
@@ -116,6 +126,23 @@ export interface CriticDocumentSource {
   /** Endmatter entries the parser did not turn into comments or changes. */
   unmanagedCommentEntries: Array<[string, EndmatterEntry]>;
   unmanagedSuggestionEntries: Array<[string, EndmatterEntry]>;
+}
+
+interface DetailsBlockSource {
+  /** Match key of the summary node, and the text it was read from. */
+  summaryKey: string;
+  summary: string;
+  body: MarkdownSourceSnapshot | null;
+}
+
+interface DetailsBlockToken {
+  type: "detailsBlock";
+  raw: string;
+  source: DetailsSource;
+  /** The body as it was lexed, with its own placeholders. */
+  protectedBody: string;
+  summaryTokens: Token[];
+  tokens: Token[];
 }
 
 interface CriticCommentToken {
@@ -1154,6 +1181,37 @@ function createCriticMarked(
     tokenizer: markedTokenizer,
     extensions: [
       {
+        name: "detailsBlock",
+        level: "block",
+        tokenizer(this: TokenizerThis, src: string) {
+          const placeholder = matchDetailsPlaceholder(src);
+          const source = placeholder && parseDetailsSource(placeholder.source);
+          if (!source) return undefined;
+
+          const protectedBody = protectRichTextRoundTripMarkdown(source.body);
+          // The body is lexed as a document of its own, whatever holds it.
+          const { top } = this.lexer.state;
+          this.lexer.state.top = true;
+          const summaryTokens = this.lexer.inline(source.summary);
+          const tokens = this.lexer.blockTokens(protectedBody, []);
+          this.lexer.state.top = top;
+          return {
+            type: "detailsBlock",
+            raw: placeholder.raw,
+            source,
+            protectedBody,
+            summaryTokens,
+            tokens,
+          } satisfies DetailsBlockToken;
+        },
+        renderer(this: RendererThis, token: Tokens.Generic) {
+          const details = token as DetailsBlockToken;
+          return `<details${details.source.open ? " open" : ""}><summary>${this.parser.parseInline(
+            details.summaryTokens,
+          )}</summary>\n${this.parser.parse(details.tokens)}</details>\n`;
+        },
+      } satisfies TokenizerAndRendererExtension,
+      {
         name: "criticCommentAnchor",
         level: "inline",
         start(src: string) {
@@ -1530,6 +1588,85 @@ function nodeMatchKey(
   return `${JSON.stringify(node)}\u0000${digests.join("\u0000")}`;
 }
 
+interface DetailsBlockInput {
+  source: DetailsSource;
+  protectedBody: string;
+  summaryNode: JSONContent;
+  tokens: SnapshotTokenInput[];
+}
+
+/**
+ * The editor nodes of each lexed block. Every token is rendered once, since
+ * rendering registers the comments written inside code.
+ */
+function readTokens(
+  parser: Marked,
+  tokens: Token[],
+  detailsInputs: Map<string, DetailsBlockInput>,
+): SnapshotTokenInput[] {
+  return tokens.map((token) => ({
+    raw: token.raw,
+    nodes:
+      token.type === "detailsBlock"
+        ? [readDetailsToken(parser, token as DetailsBlockToken, detailsInputs)]
+        : htmlToTopLevelNodes(parser.parser([token]) as string),
+  }));
+}
+
+function readDetailsToken(
+  parser: Marked,
+  token: DetailsBlockToken,
+  detailsInputs: Map<string, DetailsBlockInput>,
+): JSONContent {
+  const { source, protectedBody } = token;
+  // Reserved before the body is read, so ids follow document order.
+  const sourceId = `d${detailsInputs.size + 1}`;
+  const input: DetailsBlockInput = {
+    source,
+    protectedBody,
+    summaryNode: { type: DETAILS_SUMMARY_NODE },
+    tokens: [],
+  };
+  detailsInputs.set(sourceId, input);
+
+  const summaryParagraph = {
+    type: "paragraph",
+    raw: source.summary,
+    text: source.summary,
+    tokens: token.summaryTokens,
+  } satisfies Tokens.Paragraph;
+  const summaryContent = htmlToTopLevelNodes(
+    parser.parser([summaryParagraph]) as string,
+  )
+    .flatMap((node) => node.content ?? [])
+    .filter((node) => node.type === "text");
+  if (summaryContent.length > 0) input.summaryNode.content = summaryContent;
+
+  input.tokens = readTokens(parser, token.tokens, detailsInputs);
+  const body = input.tokens.flatMap((bodyToken) => bodyToken.nodes);
+
+  return getEditorSchema()
+    .nodeFromJSON({
+      type: DETAILS_NODE,
+      attrs: {
+        sourceId,
+        head: source.head,
+        middle: source.middle,
+        tail: source.tail,
+        summaryTags: source.summaryTags.join(" "),
+        open: source.open,
+      },
+      content: [
+        input.summaryNode,
+        {
+          type: DETAILS_CONTENT_NODE,
+          content: body.length > 0 ? body : [{ type: "paragraph" }],
+        },
+      ],
+    })
+    .toJSON() as JSONContent;
+}
+
 export function criticMarkdownToEditorState(
   markdown: string,
   options?: MarkdownOptions,
@@ -1542,33 +1679,56 @@ export function criticMarkdownToEditorState(
   reservedIds: string[];
 } {
   const parsed = parseCriticDocument(markdown, options);
-  const tokens = parsed.parser.lexer(parsed.protectedBody);
-  const tokenInputs = tokens.map((token) => {
-    const html = parsed.parser.parser([token]) as string;
-    return { raw: token.raw, nodes: htmlToTopLevelNodes(html) };
-  });
+  const detailsInputs = new Map<string, DetailsBlockInput>();
+  const tokenInputs = readTokens(
+    parsed.parser,
+    parsed.parser.lexer(parsed.protectedBody),
+    detailsInputs,
+  );
   addEndmatterComments(parsed.state);
 
   const nodes = tokenInputs.flatMap((token) => token.nodes);
   const state = parsed.state;
-  const snapshot = buildSourceSnapshot({
-    lexedBody: parsed.protectedBody,
-    originalBody: parsed.rawBody,
-    tokens: tokenInputs,
-    decode: decodeRawMarkdownPlaceholders,
-    nodeKey: (node) => nodeMatchKey(node, state.comments),
-    forcedNodes: (node) => {
-      const ids = collectNodeReviewIds(node);
-      return [...ids.commentIds, ...ids.changeIds].some((id) =>
-        state.forcedIds.has(id),
-      );
-    },
-  });
+  const isForced = (node: JSONContent) => {
+    const ids = collectNodeReviewIds(node);
+    return [...ids.commentIds, ...ids.changeIds].some((id) =>
+      state.forcedIds.has(id),
+    );
+  };
+  const snapshotOf = (
+    lexedBody: string,
+    originalBody: string,
+    tokens: SnapshotTokenInput[],
+  ) =>
+    buildSourceSnapshot({
+      lexedBody,
+      originalBody,
+      tokens,
+      decode: decodeRawMarkdownPlaceholders,
+      nodeKey: (node) => nodeMatchKey(node, state.comments),
+      forcedNodes: isForced,
+    });
+  const snapshot = snapshotOf(
+    parsed.protectedBody,
+    parsed.rawBody,
+    tokenInputs,
+  );
+  const details = new Map<string, DetailsBlockSource>();
+  for (const [sourceId, input] of detailsInputs) {
+    details.set(sourceId, {
+      summaryKey: isForced(input.summaryNode)
+        ? "forced"
+        : nodeMatchKey(input.summaryNode, state.comments),
+      summary: input.source.summary,
+      body: snapshotOf(input.protectedBody, input.source.body, input.tokens),
+    });
+  }
 
   const consumedCommentIds = new Set(state.comments.keys());
   const consumedChangeIds = new Set(state.changes.keys());
   const source: CriticDocumentSource = {
     snapshot,
+    details,
     comments: new Map(state.comments),
     changeFormats: new Map(state.changeFormats),
     reservedIds: [...new Set([...state.reservedIds, ...state.usedIds])],
@@ -1622,6 +1782,8 @@ interface CriticSerializeContext {
   /** For ids given to later parts of a split change: the original id. */
   changeIdOrigins: Map<string, string>;
   knownChangeIds: Set<string>;
+  /** Formatting tags to write instead of markdown marks (a summary's). */
+  htmlTags?: readonly string[];
 }
 
 type CommentPlacement = "attributes" | "reference" | "endmatter";
@@ -1909,6 +2071,41 @@ function serializeCodeElementContent(
   return result;
 }
 
+const htmlTagsByMark: Record<string, string[]> = {
+  STRONG: ["b", "strong"],
+  EM: ["i", "em"],
+  CODE: ["code"],
+};
+
+/**
+ * Writes `<` as `&lt;` where `pattern` says the text would read back as an
+ * HTML tag and take a `<details>` block apart. Code keeps its text, except in
+ * a summary that writes code as a tag.
+ */
+function escapeTagsInText(
+  node: JSONContent,
+  pattern: RegExp,
+  codeIsHtml = false,
+): JSONContent {
+  if (node.type === "codeBlock") return node;
+  if (node.type === "text" && typeof node.text === "string") {
+    const isCode = (node.marks ?? []).some((mark) => mark.type === "code");
+    return isCode && !codeIsHtml
+      ? node
+      : { ...node, text: node.text.replace(pattern, "&lt;") };
+  }
+  if (!node.content) return node;
+  return {
+    ...node,
+    content: node.content.map((child) =>
+      escapeTagsInText(child, pattern, codeIsHtml),
+    ),
+  };
+}
+
+const anyTagStart = /<(?=[a-z/!?])/gi;
+const detailsTagStart = /<(?=\/?(?:details|summary)\b)/gi;
+
 function createCriticTurndownService(contextRef: {
   current: CriticSerializeContext;
 }): TurndownService {
@@ -1963,6 +2160,20 @@ function createCriticTurndownService(contextRef: {
         content,
         contextRef.current,
       );
+    },
+  });
+
+  // Markdown is not read inside a `<summary>`, so one written with formatting
+  // tags keeps them.
+  const formattingTag = (nodeName: string) =>
+    contextRef.current.htmlTags?.find((tag) =>
+      (htmlTagsByMark[nodeName] ?? []).includes(tag),
+    );
+  service.addRule("htmlFormattingTag", {
+    filter: (node) => formattingTag(node.nodeName) !== undefined,
+    replacement(content, node) {
+      const tag = formattingTag(node.nodeName);
+      return `<${tag}>${content}</${tag}>`;
     },
   });
 
@@ -2128,6 +2339,8 @@ export function editorStateToCriticMarkdown(
     node: JSONContent,
     context: CriticSerializeContext,
   ): string => {
+    if (node.type === DETAILS_NODE) return serializeDetails(node, context);
+
     const previous = contextRef.current;
     contextRef.current = context;
     try {
@@ -2145,14 +2358,17 @@ export function editorStateToCriticMarkdown(
     }
   };
 
-  let body: string;
-  const snapshot = source?.snapshot ?? null;
-  if (snapshot) {
+  const serializeNodes = (
+    snapshot: MarkdownSourceSnapshot,
+    nodes: JSONContent[],
+    context: CriticSerializeContext,
+    prepare: (node: JSONContent) => JSONContent = (node) => node,
+  ): string => {
     const canonicalOriginals = new Map<number, string>();
-    body = serializeWithSourceSnapshot({
+    return serializeWithSourceSnapshot({
       snapshot,
-      nodes: doc.content ?? [],
-      nodeKey: (node) => nodeMatchKey(node, comments),
+      nodes,
+      nodeKey: (node) => nodeMatchKey(node, context.comments),
       sameContent: (originalIndex, node) => {
         const originalNode = snapshot.nodes[originalIndex];
         if (!originalNode) return false;
@@ -2160,34 +2376,123 @@ export function editorStateToCriticMarkdown(
           canonicalOriginals.set(
             originalIndex,
             serializeNodeWith(
-              originalNode,
+              prepare(originalNode),
               createContext(source?.comments ?? comments),
             ),
           );
         }
         return (
           canonicalOriginals.get(originalIndex) ===
-          serializeNodeWith(node, createContext(comments))
+          serializeNodeWith(prepare(node), createContext(comments))
         );
       },
-      serializeNode: (node) => serializeNodeWith(node, mainContext),
-      onUntouchedNode: (node) => {
-        const ids = collectNodeReviewIds(node);
-        for (const id of ids.commentIds) mainContext.emittedCommentIds.add(id);
-        for (const id of ids.changeIds) {
-          const change = changes.get(id);
-          if (change) mainContext.emittedChanges.set(id, change);
-        }
-      },
+      serializeNode: (node) => serializeNodeWith(prepare(node), context),
+      onUntouchedNode: (node) => markEmitted(node, context),
     });
+  };
+
+  const markEmitted = (node: JSONContent, context: CriticSerializeContext) => {
+    const ids = collectNodeReviewIds(node);
+    for (const id of ids.commentIds) context.emittedCommentIds.add(id);
+    for (const id of ids.changeIds) {
+      const change = changes.get(id);
+      if (change) context.emittedChanges.set(id, change);
+    }
+  };
+
+  /**
+   * Writes a `<details>` block with its HTML lines as they were read; inside,
+   * an untouched summary and untouched body blocks keep their bytes too.
+   */
+  const serializeDetails = (
+    node: JSONContent,
+    context: CriticSerializeContext,
+  ): string => {
+    const [summaryNode, contentNode] = node.content ?? [];
+    const attrs = node.attrs ?? {};
+    const original = source?.details.get(String(attrs.sourceId));
+
+    let summary: string;
+    if (!summaryNode) {
+      summary = "";
+    } else if (
+      original?.summaryKey === nodeMatchKey(summaryNode, context.comments)
+    ) {
+      markEmitted(summaryNode, context);
+      summary = original.summary;
+    } else {
+      const htmlTags = String(attrs.summaryTags ?? "")
+        .split(" ")
+        .filter(Boolean);
+      const paragraph = escapeTagsInText(
+        { ...summaryNode, type: "paragraph" },
+        anyTagStart,
+        htmlTags.includes("code"),
+      );
+      // The sets of written ids are shared with the document's context.
+      summary = serializeNodeWith(paragraph, { ...context, htmlTags }).replace(
+        /\s*\n\s*/g,
+        " ",
+      );
+    }
+
+    const nodes = contentNode?.content ?? [];
+    const prepare = (child: JSONContent) =>
+      child.type === DETAILS_NODE
+        ? child
+        : escapeTagsInText(child, detailsTagStart);
+    let body: string;
+    if (original?.body) {
+      body = serializeNodes(original.body, nodes, context, prepare);
+    } else {
+      const blocks = nodes
+        .map((child) => serializeNodeWith(prepare(child), context))
+        .filter(Boolean);
+      body = ["", ...blocks, ""].join("\n\n").replace(/^\n/, "");
+    }
+
+    return `${attrs.head}${summary}${attrs.middle}${body}${attrs.tail}`;
+  };
+
+  // Ordinary blocks are written together; a details block stands on its own,
+  // out of reach of the heading spacing rules, which would glue a heading to
+  // its summary.
+  const serializeWithoutSnapshot = (nodes: JSONContent[]): string => {
+    const parts: string[] = [];
+    let run: JSONContent[] = [];
+    const flushRun = () => {
+      if (run.length === 0) return;
+      const html = getHTMLFromFragment(
+        ProseMirrorNode.fromJSON(
+          schema,
+          padWhitespaceChangeText({ type: "doc", content: run }),
+        ).content,
+        schema,
+      );
+      const markdown = normalizeBlockSpacing(
+        `${service.turndown(mergeVideoEmbedCaptions(html)).trimEnd()}\n`,
+      ).trimEnd();
+      if (markdown) parts.push(markdown);
+      run = [];
+    };
+    for (const node of nodes) {
+      if (node.type === DETAILS_NODE) {
+        flushRun();
+        parts.push(serializeDetails(node, mainContext));
+      } else {
+        run.push(node);
+      }
+    }
+    flushRun();
+    return parts.join("\n\n");
+  };
+
+  let body: string;
+  const snapshot = source?.snapshot ?? null;
+  if (snapshot) {
+    body = serializeNodes(snapshot, doc.content ?? [], mainContext);
   } else {
-    const html = getHTMLFromFragment(
-      ProseMirrorNode.fromJSON(schema, padWhitespaceChangeText(doc)).content,
-      schema,
-    );
-    body = normalizeBlockSpacing(
-      `${service.turndown(mergeVideoEmbedCaptions(html)).trimEnd()}\n`,
-    );
+    body = `${serializeWithoutSnapshot(doc.content ?? []).trimEnd()}\n`;
   }
 
   const suggestionEntries = new Map<string, EndmatterEntry>();

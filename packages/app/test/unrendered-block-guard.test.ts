@@ -450,8 +450,8 @@ describe("our raw blocks beyond tables", () => {
   const detailsMarkdown = [
     "Intro.",
     "",
+    // No blank line after the summary: HTML that rich text keeps read-only.
     "<details><summary>Changelog</summary>",
-    "",
     "- First change",
     "",
     "</details>",

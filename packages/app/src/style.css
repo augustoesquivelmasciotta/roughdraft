@@ -262,7 +262,47 @@
     --rd-change-removed: #f87171;
   }
 
-  /* Read-only previews of raw markdown blocks, such as <details> sections. */
+  /* <details> blocks: a summary line that toggles the editable body. */
+  .tiptap .rd-details {
+    @apply relative my-4 rounded-xl border border-[#E9E5DE] py-2 pr-4 pl-9 dark:border-slate-700;
+  }
+
+  .tiptap .rd-details-toggle {
+    @apply absolute top-2.5 left-2.5 flex size-5 cursor-pointer items-center justify-center rounded text-stone-500 transition hover:bg-stone-100 hover:text-stone-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200;
+    font-size: 0.75rem;
+    line-height: 1;
+  }
+
+  .tiptap .rd-details-toggle::before {
+    content: "▾";
+  }
+
+  .tiptap .rd-details[data-open="false"] > .rd-details-toggle::before {
+    content: "▸";
+  }
+
+  .tiptap [data-details-summary] {
+    @apply cursor-pointer font-medium text-slate-900 dark:text-slate-100;
+    min-height: 1.5em;
+  }
+
+  .tiptap [data-details-content] {
+    @apply mt-2;
+  }
+
+  .tiptap [data-details-content] > :last-child {
+    margin-bottom: 0.5em;
+  }
+
+  .tiptap
+    .rd-details[data-open="false"]
+    > .rd-details-inner
+    > [data-details-content] {
+    display: none;
+  }
+
+  /* Read-only previews of raw markdown blocks, such as <details> sections
+     rich text cannot write back safely. */
   .tiptap .rd-raw-block {
     @apply my-4;
   }

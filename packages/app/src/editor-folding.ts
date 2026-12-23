@@ -2,6 +2,7 @@ import { type Editor, Extension } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
+import { revealDetailsAt } from "./editor-details";
 
 /**
  * View-only folding for long review documents: collapse the section under a
@@ -346,7 +347,8 @@ export const SectionFolding = Extension.create({
 });
 
 /**
- * Unfolds whatever hides `element` (a folded section or a folded code block)
+ * Unfolds whatever hides `element` (a folded section, a folded code block or
+ * a closed details block)
  * so navigation can scroll to it.
  */
 export function revealFoldedContent(editor: Editor, element: Element) {
@@ -364,4 +366,5 @@ export function revealFoldedContent(editor: Editor, element: Element) {
       pos,
     } satisfies FoldingMeta),
   );
+  revealDetailsAt(editor, pos);
 }

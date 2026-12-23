@@ -181,6 +181,26 @@ function skipFence(lines: LineInfo[], openIndex: number, fence: OpenFence) {
   return lines.length;
 }
 
+const containerPrefixPattern =
+  /^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d+[.)](?=[ \t])))*[ \t]*/;
+
+/**
+ * The line after a closed fence written inside a quote or a list item, or null
+ * when the line opens none.
+ */
+function skipNestedFence(lines: LineInfo[], openIndex: number): number | null {
+  const content = (line: LineInfo | undefined) =>
+    line?.text.replace(containerPrefixPattern, "") ?? "";
+  const fence = matchOpeningFence(content(lines[openIndex]));
+  if (!fence) return null;
+
+  for (let index = openIndex + 1; index < lines.length; index += 1) {
+    if (isClosingFence(content(lines[index]), fence)) return index + 1;
+  }
+
+  return null;
+}
+
 function countMatches(text: string, pattern: RegExp): number {
   return [...text.matchAll(pattern)].length;
 }
@@ -199,10 +219,17 @@ function findDetailsEnd(lines: LineInfo[], openIndex: number): number | null {
         index = skipFence(lines, index, fence);
         continue;
       }
+      const afterNestedFence = skipNestedFence(lines, index);
+      if (afterNestedFence !== null) {
+        index = afterNestedFence;
+        continue;
+      }
     }
 
-    depth += countMatches(line.text, /<details\b/gi);
-    depth -= countMatches(line.text, /<\/details\s*>/gi);
+    // A tag written as inline code is text, not a tag.
+    const text = line.text.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, "");
+    depth += countMatches(text, /<details\b/gi);
+    depth -= countMatches(text, /<\/details\s*>/gi);
     if (depth <= 0) {
       return /<\/details\s*>[ \t]*$/i.test(line.text) ? index : null;
     }

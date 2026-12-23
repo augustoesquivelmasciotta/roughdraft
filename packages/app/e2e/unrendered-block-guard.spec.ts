@@ -11,8 +11,8 @@ import {
 const markdown = [
   "# Guard",
   "",
+  // No blank line after the summary: HTML that rich text keeps read-only.
   "<details><summary>Changelog</summary>",
-  "",
   "- First change",
   "",
   "</details>",
@@ -32,7 +32,7 @@ test.describe("a raw block in editing mode", () => {
     removeMarkdownProject(projectDir);
   });
 
-  test("refuses a Backspace that would delete a <details> section and lets typing go on @smoke", async ({
+  test("refuses a Backspace that would delete a read-only <details> section and lets typing go on @smoke", async ({
     page,
   }) => {
     const filePath = writeProjectFile(projectDir, "guard.md", markdown);

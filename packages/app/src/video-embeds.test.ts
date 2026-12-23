@@ -525,12 +525,11 @@ describe("videos inside a details block", () => {
 
   it("plays embeds and links there, resolved like everywhere else", () => {
     const { element } = openDocument(details);
-    const block = element.querySelector('[data-testid="raw-markdown-block"]');
+    const block = element.querySelector('[data-testid="details-block"]');
     const sources = [...(block?.querySelectorAll(VIDEO) ?? [])].map((video) =>
       video.getAttribute("src"),
     );
 
-    expect(block?.querySelector("details")).not.toBeNull(); // selector-check-ignore
     expect(sources).toEqual([
       "/api/files?projectPath=%2Fproj&path=clips%2Fdemo.mp4#t=0.001",
       "/api/files?projectPath=%2Fproj&path=clips%2Fother.webm#t=0.001",
@@ -796,7 +795,7 @@ describe("expanded (full screen) players", () => {
     }
   });
 
-  it("works in the player of a <details> preview", () => {
+  it("works in the player of a read-only preview", () => {
     const root = document.createElement("div");
     root.innerHTML =
       '<p><a href="/x.mp4" data-markdown-src="x.mp4">x clip</a></p>';

@@ -16,7 +16,7 @@ import { isPlayableVideoTarget } from "./video-targets";
  * (or the file name). The markdown layer writes both back exactly as they
  * were, and comments anchor on that text like on any other. The player is a
  * widget decoration beside the block, so editing the text never rebuilds it.
- * Videos inside a `<details>` block are in a read-only preview that is not
+ * Videos inside a raw block are in a read-only preview that is not
  * part of the document, and get their players from `attachVideoPlayers`.
  */
 
@@ -159,7 +159,7 @@ interface FullscreenController {
  * first, by moving the `<video>` (and the toggle) into it synchronously, which
  * keeps playback; the real Fullscreen API is only asked for on top of that,
  * never awaited. The player's own DOM is outside the document model
- * (a widget decoration, or the preview of a `<details>` block), so none of this
+ * (a widget decoration, or the preview of a raw block), so none of this
  * is a document change.
  */
 function createFullscreenController(
@@ -440,7 +440,7 @@ const BLOCK_SELECTOR = "p, li, td, th, h1, h2, h3, h4, h5, h6, blockquote, div";
 
 /**
  * Puts players into rendered HTML that is not part of the editor document
- * (the preview of a `<details>` block): after the block holding each video
+ * (the preview of a raw block): after the block holding each video
  * link, or before it for an embed, the same as in the document.
  */
 export function attachVideoPlayers(root: HTMLElement): void {

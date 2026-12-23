@@ -1,6 +1,7 @@
 import { tables, taskListItems } from "@joplin/turndown-plugin-gfm";
 import { Marked, marked, type TokenizerObject } from "marked";
 import TurndownService from "turndown";
+import { parseDetailsSource } from "./details-source";
 import {
   findDetailsBlocks,
   findFencedCodeRanges,
@@ -18,6 +19,9 @@ import {
 
 export const rawMarkdownBlockAttribute = "data-markdown-raw-block";
 export const rawMarkdownBlockTypeAttribute = "data-markdown-raw-block-type";
+
+/** Placeholder for a `<details>` block that rich text can edit. */
+const detailsBlockAttribute = "data-markdown-details-block";
 
 /** Which construct a raw block keeps as source, so a placeholder can name it. */
 export type RawMarkdownBlockType =
@@ -85,8 +89,28 @@ function createRawMarkdownBlock(
   )}" ${rawMarkdownBlockTypeAttribute}="${blockType}"></div>\n`;
 }
 
+function createDetailsBlock(markdown: string): string {
+  return `<div ${detailsBlockAttribute}="${escapeHtml(
+    encodeRawMarkdownBlock(markdown),
+  )}"></div>\n`;
+}
+
+const detailsBlockPlaceholderPattern = new RegExp(
+  `^<div ${detailsBlockAttribute}="([^"]*)"></div>(?:\\n|$)`,
+);
+
+/** Reads the details placeholder `markdown` starts with, if there is one. */
+export function matchDetailsPlaceholder(
+  markdown: string,
+): { raw: string; source: string } | null {
+  const match = detailsBlockPlaceholderPattern.exec(markdown);
+  return match
+    ? { raw: match[0], source: decodeRawMarkdownBlock(match[1] ?? "") }
+    : null;
+}
+
 const rawMarkdownBlockPlaceholderPattern = new RegExp(
-  `<div ${rawMarkdownBlockAttribute}="([^"]*)"(?: ${rawMarkdownBlockTypeAttribute}="[^"]*")?></div>(\\n?)`,
+  `<div (?:${rawMarkdownBlockAttribute}|${detailsBlockAttribute})="([^"]*)"(?: ${rawMarkdownBlockTypeAttribute}="[^"]*")?></div>(\\n?)`,
   "g",
 );
 
@@ -106,8 +130,9 @@ export function decodeRawMarkdownPlaceholders(markdown: string): string {
 
 function replaceSpans(
   markdown: string,
-  spans: MarkdownBlockSpan[],
-  blockType: RawMarkdownBlockType,
+  spans: Array<
+    MarkdownBlockSpan & { createPlaceholder: (markdown: string) => string }
+  >,
 ): string {
   if (spans.length === 0) return markdown;
 
@@ -118,27 +143,33 @@ function replaceSpans(
   )) {
     if (span.start < cursor) continue;
     output += markdown.slice(cursor, span.start);
-    output += createRawMarkdownBlock(
-      markdown.slice(span.start, span.end),
-      blockType,
-    );
+    output += span.createPlaceholder(markdown.slice(span.start, span.end));
     cursor = span.end;
   }
 
   return output + markdown.slice(cursor);
 }
 
-function protectRawHtmlBlocks(markdown: string): string {
-  const withDetailsProtected = replaceSpans(
-    markdown,
-    findDetailsBlocks(markdown),
-    "details",
-  );
-  return replaceSpans(
-    withDetailsProtected,
-    findHtmlCommentBlocks(withDetailsProtected),
-    "html-comment",
-  );
+function createDetailsPlaceholder(markdown: string): string {
+  return parseDetailsSource(markdown)
+    ? createDetailsBlock(markdown)
+    : createRawMarkdownBlock(markdown, "details");
+}
+
+// One pass, so a block inside another (a comment in a details body, a details
+// block that is commented out) stays part of the outer one.
+function protectHtmlBlocks(markdown: string): string {
+  return replaceSpans(markdown, [
+    ...findDetailsBlocks(markdown).map((span) => ({
+      ...span,
+      createPlaceholder: createDetailsPlaceholder,
+    })),
+    ...findHtmlCommentBlocks(markdown).map((span) => ({
+      ...span,
+      createPlaceholder: (source: string) =>
+        createRawMarkdownBlock(source, "html-comment"),
+    })),
+  ]);
 }
 
 // Width of a line's leading whitespace in columns (a tab counts to the next
@@ -242,13 +273,14 @@ function protectPipeSensitiveTables(markdown: string): string {
 
 /**
  * Replaces constructs the rich-text editor cannot represent faithfully with
- * opaque placeholders that serialize back to their original text. Fenced
+ * opaque placeholders that serialize back to their original text, and
+ * `<details>` blocks it can edit with a placeholder the parser opens up. Fenced
  * code is never rewritten: diffs often contain `<details>`, HTML comments or
  * table-like lines as literal text.
  */
 export function protectRichTextRoundTripMarkdown(markdown: string): string {
   return transformOutsideFencedCode(
-    protectIndentedCodeAfterLists(protectRawHtmlBlocks(markdown)),
+    protectIndentedCodeAfterLists(protectHtmlBlocks(markdown)),
     protectPipeSensitiveTables,
   );
 }

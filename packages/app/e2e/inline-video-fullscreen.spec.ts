@@ -245,8 +245,8 @@ test.describe("inline video full screen (regression guard)", () => {
       detailsSource,
     );
     await openMarkdownFile(page, detailsPath);
-    const block = page.getByTestId("raw-markdown-block");
-    await block.locator("summary").click(); // selector-check-ignore
+    const block = page.getByTestId("details-block");
+    await block.getByTestId("details-summary").click();
     await expect(block.getByTestId("video-player")).toHaveAttribute(
       "data-state",
       "ready",
