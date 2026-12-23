@@ -1,7 +1,10 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { Editor } from "@tiptap/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CriticComment,
+  createCriticChange,
   createCriticComment,
   criticMarkdownToEditorState,
   editorStateToCriticMarkdown,
@@ -54,6 +57,18 @@ function save(
   comments: Map<string, CriticComment>,
 ) {
   return editorStateToCriticMarkdown({ ...doc, ...target.getJSON() }, comments);
+}
+
+function press(target: Editor, key: string) {
+  target.view.dom.dispatchEvent(
+    new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
+  );
+}
+
+function typeAfter(target: Editor, text: string, typed: string) {
+  target.view.dispatch(
+    target.state.tr.insertText(typed, findText(target, text).to),
+  );
 }
 
 describe("text inside a details block", () => {
@@ -205,6 +220,269 @@ describe("text inside a details block", () => {
   });
 });
 
+describe("comments whose words look like HTML", () => {
+  const words = [
+    "close with </details> here",
+    "open a <details> one",
+    "end the </summary>",
+    "use <br> or <a href='x'>",
+    "a ` tick and </details>",
+  ];
+
+  function commentOn(source: string, anchor: string, content: string) {
+    const { editor, doc, comments } = open(source);
+    const { from, to } = findText(editor, anchor);
+    editor.view.dispatch(
+      editor.state.tr.addMark(
+        from,
+        to,
+        editor.schema.marks.commentRef.create({ commentIds: ["c1"] }),
+      ),
+    );
+    const saved = save(
+      editor,
+      doc,
+      new Map(comments).set("c1", createCriticComment({ id: "c1", content })),
+    );
+    editor.destroy();
+    return saved;
+  }
+
+  it.each(
+    words.flatMap((content) => [
+      ["the body", "item two", content],
+      ["the summary", "Ver las 2", content],
+    ]),
+  )("in %s (on %s) keep the block whole over later edits: %s", (_where, anchor, content) => {
+    const saved = commentOn(markdown, anchor, content);
+    expect(saved).toContain(`{==${anchor}==}{>>${content}<<}`);
+
+    const reopened = open(saved);
+    expect(reopened.comments.get("c1")?.content).toBe(content);
+    expect(save(reopened.editor, reopened.doc, reopened.comments)).toBe(saved);
+
+    typeAfter(reopened.editor, "item one", " edited");
+    expect(save(reopened.editor, reopened.doc, reopened.comments)).toBe(
+      saved.replace("item one", "item one edited"),
+    );
+
+    typeAfter(reopened.editor, "Ver las 2", "!");
+    const twice = save(reopened.editor, reopened.doc, reopened.comments);
+    expect(twice).toMatch(
+      /^<details><summary>.*<\/summary>\n\n- item one edited$/m,
+    );
+    expect(twice).toContain("\n\n</details>\n\nAfter.\n");
+    expect(twice).toContain(`{>>${content}<<}`);
+  });
+
+  it("in a suggestion written by hand do not end the block", () => {
+    const source = markdown.replace(
+      "item two",
+      'item {++</details>++}{id="s1"} {~~<details>~>two~~}{id="s2"} {--`<details>`--}{id="s3"}',
+    );
+    const { editor, doc, comments } = open(source);
+    typeAfter(editor, "Ver las 2", "!");
+
+    expect(save(editor, doc, comments)).toBe(
+      source.replace("Ver las 2", "Ver las 2!"),
+    );
+  });
+
+  it("stop at the paragraph: an unclosed marker does not hide the real tags", () => {
+    const source = markdown.replace("item two", "item {>>two");
+    const { editor, doc, comments } = open(`${source}\nEnd <<} here.\n`);
+    typeAfter(editor, "item one", " edited");
+
+    expect(save(editor, doc, comments)).toBe(
+      `${source.replace("item one", "item one edited")}\nEnd <<} here.\n`,
+    );
+  });
+});
+
+describe("the gaps around a details block", () => {
+  const block = markdown.slice(
+    markdown.indexOf("<details>"),
+    markdown.indexOf("\n\nAfter."),
+  );
+
+  it.each([
+    ["another block", `Before.\n\n${block}\n${block.replace("one", "1")}\n`],
+    ["a paragraph", `Before.\n\n${block}\nAfter\n`],
+    ["a list that goes on", `Before.\n\n1. a\n\n${block}\n2. b\n`],
+    ["the paragraph above", `Before.\n${block}\n\n\nAfter\n`],
+  ])("stay as written with no blank line: %s", (_shape, source) => {
+    const { editor, doc, comments } = open(source);
+    expect(save(editor, doc, comments)).toBe(source);
+
+    typeAfter(editor, "Before.", " Edited.");
+    const outside = source.replace("Before.", "Before. Edited.");
+    expect(save(editor, doc, comments)).toBe(outside);
+
+    typeAfter(editor, "item one", " edited");
+    expect(save(editor, doc, comments)).toBe(
+      outside.replace("item one", "item one edited"),
+    );
+  });
+});
+
+describe("a review document with several details blocks", () => {
+  const source = readFileSync(
+    path.join(
+      process.cwd(),
+      "test/fixtures/markdown/details-review-document.md",
+    ),
+    "utf8",
+  );
+
+  it("is written back byte for byte when nothing changed", () => {
+    const { editor, doc, comments } = open(source);
+    expect(save(editor, doc, comments)).toBe(source);
+  });
+
+  it.each([
+    "Clean only the stale notices",
+    "Notice two",
+    "Second",
+    "Last one",
+    "Ver las 3",
+    "Text right after the block.",
+    "I do it",
+  ])("changes only the line edited: %s", (text) => {
+    const { editor, doc, comments } = open(source);
+    typeAfter(editor, text, " edited");
+    expect(save(editor, doc, comments)).toBe(
+      source.replace(text, `${text} edited`),
+    );
+  });
+});
+
+describe("undo, suggesting and viewing inside a details block", () => {
+  it("undoes and redoes an edit in the body and in the summary", () => {
+    const { editor, doc, comments } = open(markdown);
+    typeAfter(editor, "item one", " edited");
+    const edited = save(editor, doc, comments);
+
+    editor.commands.undo();
+    expect(save(editor, doc, comments)).toBe(markdown);
+    editor.commands.redo();
+    expect(save(editor, doc, comments)).toBe(edited);
+    editor.commands.undo();
+
+    typeAfter(editor, "Ver las 2", "!");
+    editor.commands.undo();
+    expect(save(editor, doc, comments)).toBe(markdown);
+  });
+
+  it("writes suggestions inside the block, and they reopen as suggestions", () => {
+    const { editor, doc, comments } = open(markdown);
+    const mark = (kind: "addition" | "deletion", changeId: string) =>
+      editor.schema.marks.criticChange.create({
+        ...createCriticChange(kind),
+        changeId,
+      });
+    const { tr } = editor.state;
+    const deleted = findText(editor, "two");
+    tr.addMark(deleted.from, deleted.to, mark("deletion", "s2"));
+    tr.insert(
+      findText(editor, "item one").to,
+      editor.schema.text(" </details>", [mark("addition", "s1")]),
+    );
+    editor.view.dispatch(tr);
+
+    const saved = save(editor, doc, comments);
+    expect(saved).toMatch(/^- item one ?\{\+\+ ?&lt;\/details>\+\+\}/m);
+    expect(saved).toMatch(/^- item \{--two--\}.*\n\n<\/details>\n\nAfter\.$/m);
+
+    editor.destroy();
+    const reopened = open(saved);
+    expect(save(reopened.editor, reopened.doc, reopened.comments)).toBe(saved);
+    const kinds = new Set<string>();
+    reopened.editor.state.doc.descendants((node) => {
+      for (const { type, attrs } of node.marks) {
+        if (type.name === "criticChange") kinds.add(attrs.kind);
+      }
+    });
+    expect([...kinds].sort()).toEqual(["addition", "deletion"]);
+  });
+
+  it("opens and closes in viewing mode, where keys edit nothing", () => {
+    const { editor, doc, comments } = open(markdown);
+    editor.setEditable(false);
+    const details = editor.view.dom.querySelector<HTMLElement>(
+      '[data-testid="details-block"]',
+    );
+    details
+      ?.querySelector<HTMLElement>('[data-testid="details-summary"]')
+      ?.click();
+    expect(details?.dataset.open).toBe("true");
+
+    editor.commands.setTextSelection(findText(editor, "item one").from);
+    for (const key of ["Backspace", "Delete", "Enter"]) press(editor, key);
+    expect(save(editor, doc, comments)).toBe(markdown);
+  });
+});
+
+describe("several blocks put into a summary", () => {
+  const paragraphs = "<p>one</p><p>two</p>";
+
+  it.each([
+    ["at the caret", "Ver las 2", 9, 9, "Ver las 2one two"],
+    ["over a selection", "Ver las 2", 0, 3, "one two las 2"],
+  ])("join it as one line %s, and undo takes them out", (_where, text, from, to, summary) => {
+    const { editor, doc, comments } = open(markdown);
+    const start = findText(editor, text).from;
+    editor.commands.setTextSelection({ from: start + from, to: start + to });
+    editor.commands.insertContent(paragraphs);
+
+    expect(save(editor, doc, comments)).toBe(
+      markdown.replace("Ver las 2", summary),
+    );
+    editor.commands.undo();
+    expect(save(editor, doc, comments)).toBe(markdown);
+    editor.commands.redo();
+    expect(save(editor, doc, comments)).toBe(
+      markdown.replace("Ver las 2", summary),
+    );
+  });
+
+  it("keeps what the same edit did before them", () => {
+    const { editor, doc, comments } = open(markdown);
+    const { from, to } = findText(editor, "Ver las 2");
+    editor
+      .chain()
+      .insertContentAt(1, "Well before. ")
+      .setTextSelection(to + "Well before. ".length)
+      .insertContent(paragraphs)
+      .run();
+
+    expect(from).toBeGreaterThan(1);
+    expect(save(editor, doc, comments)).toBe(
+      markdown
+        .replace("Before.", "Well before. Before.")
+        .replace("Ver las 2", "Ver las 2one two"),
+    );
+  });
+
+  it("go in as blocks in the body", () => {
+    const { editor, doc, comments } = open(markdown.replace(/^- /gm, ""));
+    editor.commands.insertContentAt(
+      findText(editor, "item two").to,
+      paragraphs,
+    );
+
+    expect(save(editor, doc, comments)).toContain(
+      "item two\n\none\n\ntwo\n\n</details>\n\nAfter.\n",
+    );
+  });
+
+  it("change nothing when they hold no text", () => {
+    const { editor, doc, comments } = open(markdown);
+    editor.commands.setTextSelection(findText(editor, "Ver las 2").to);
+    editor.commands.setHorizontalRule();
+    expect(save(editor, doc, comments)).toBe(markdown);
+  });
+});
+
 describe("details shapes rich text cannot write back", () => {
   it.each([
     [
@@ -220,15 +498,20 @@ describe("details shapes rich text cannot write back", () => {
       "an indented block",
       "- item\n\n  <details><summary>S</summary>\n\n  text\n\n  </details>\n",
     ],
-    [
-      "CRLF line endings",
-      "<details><summary>S</summary>\r\n\r\ntext\r\n\r\n</details>\r\n",
-    ],
   ])("stay read-only and unchanged: %s", (_shape, source) => {
     const { editor, doc, comments } = open(source);
 
     expect(() => findText(editor, "text")).toThrow();
-    expect(save(editor, doc, comments).trimEnd()).toBe(source.trimEnd());
+    expect(save(editor, doc, comments)).toBe(source);
+  });
+
+  it("keep CRLF inside the block, though the document's last CRLF becomes LF", () => {
+    // Rich text writes LF between blocks in any CRLF file, details or not.
+    const block = "<details><summary>S</summary>\r\n\r\ntext\r\n\r\n</details>";
+    const { editor, doc, comments } = open(`${block}\r\n`);
+
+    expect(() => findText(editor, "text")).toThrow();
+    expect(save(editor, doc, comments)).toBe(`${block}\n`);
   });
 });
 
@@ -304,9 +587,7 @@ describe("opening and closing a details block", () => {
     const { editor, doc, comments } = open(markdown);
     editor.commands.setTextSelection(findText(editor, text)[side]);
 
-    editor.view.dom.dispatchEvent(
-      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }),
-    );
+    press(editor, key);
 
     const saved = save(editor, doc, comments);
     expect(saved).toContain("<details><summary>Ver las 2</summary>\n\n");
@@ -322,13 +603,7 @@ describe("opening and closing a details block", () => {
     const { editor } = open(source);
     editor.commands.setTextSelection(findText(editor, text).from);
 
-    editor.view.dom.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "Backspace",
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
+    press(editor, "Backspace");
 
     const { $from } = editor.state.selection;
     expect($from.parent.textContent).toBe(text);

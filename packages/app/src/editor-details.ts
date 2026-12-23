@@ -1,6 +1,10 @@
 import { type Editor, mergeAttributes, Node } from "@tiptap/core";
 import { lift } from "@tiptap/pm/commands";
-import type { Node as ProseMirrorNode, ResolvedPos } from "@tiptap/pm/model";
+import type {
+  Fragment,
+  Node as ProseMirrorNode,
+  ResolvedPos,
+} from "@tiptap/pm/model";
 import {
   type EditorState,
   Plugin,
@@ -8,6 +12,7 @@ import {
   Selection,
   TextSelection,
 } from "@tiptap/pm/state";
+import { Mapping, ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 
 /**
@@ -144,6 +149,75 @@ function carryOverrides(
   return next;
 }
 
+/** Whether an edit closed a details block early and carried on in a copy. */
+function splitsDetails(
+  oldDoc: ProseMirrorNode,
+  newDoc: ProseMirrorNode,
+  mapping: Mapping,
+): boolean {
+  let split = false;
+  forEachDetails(oldDoc, (node, pos) => {
+    const start = mapping.mapResult(pos, 1);
+    const end = mapping.mapResult(pos + node.nodeSize, -1);
+    if (start.deleted || end.deleted) return;
+    const after = newDoc.nodeAt(start.pos);
+    split ||=
+      after?.type.name === DETAILS_NODE && start.pos + after.nodeSize < end.pos;
+  });
+  return split;
+}
+
+function oneLineText(content: Fragment): string {
+  return content
+    .textBetween(0, content.size, " ", " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Blocks put into a summary, whatever puts them there (a drop, a menu, a
+ * command), do not fit in it, and ProseMirror makes room by splitting the
+ * details block in two. The split is taken back and their text joins the line.
+ */
+function createDetailsSplitGuard() {
+  return new Plugin({
+    appendTransaction: (transactions, oldState, newState) => {
+      if (
+        !transactions.some((tr) => tr.docChanged) ||
+        transactions.some((tr) => tr.getMeta("preventUpdate") !== undefined)
+      ) {
+        return null;
+      }
+      const mapping = new Mapping();
+      for (const tr of transactions) mapping.appendMapping(tr.mapping);
+      if (!splitsDetails(oldState.doc, newState.doc, mapping)) return null;
+
+      const steps = transactions.flatMap((tr) =>
+        tr.steps.map((step, index) => ({
+          step,
+          before: tr.docs[index] ?? tr.before,
+          after: tr.docs[index + 1] ?? tr.doc,
+        })),
+      );
+      const splitAt = steps.findIndex(({ step, before, after }) =>
+        splitsDetails(before, after, new Mapping([step.getMap()])),
+      );
+      const step = steps[splitAt]?.step;
+      if (!(step instanceof ReplaceStep)) return null;
+
+      const { tr } = newState;
+      for (const undone of steps.slice(splitAt).reverse()) {
+        tr.step(undone.step.invert(undone.before));
+      }
+      const text = oneLineText(step.slice.content);
+      if (text) tr.insertText(text, step.from, step.to);
+      return tr
+        .setSelection(Selection.near(tr.doc.resolve(step.from + text.length)))
+        .scrollIntoView();
+    },
+  });
+}
+
 function createDetailsViewPlugin() {
   return new Plugin<DetailsViewState>({
     key: detailsViewPluginKey,
@@ -205,8 +279,7 @@ function createDetailsViewPlugin() {
     props: {
       decorations: (state) =>
         detailsViewPluginKey.getState(state)?.decorations ?? null,
-      // Several blocks pasted into the one-line summary would split the block
-      // apart; they join it as one line of text.
+      // Text pasted into the one-line summary joins it as one line.
       handlePaste: (view, _event, slice) => {
         const { $from, $to } = view.state.selection;
         if (
@@ -304,18 +377,40 @@ function placeCaret(editor: Editor, selection: Selection): true {
 }
 
 /**
- * Brings the editor's caret to where the browser already shows it. The browser
- * reports a move a moment later, so a click or a key right after an arrow key
- * would otherwise act on the old caret.
+ * The selection as the browser shows it. The browser reports a move a moment
+ * later, so a click or a key right after an arrow key would otherwise act on
+ * the old caret.
  */
-function readBrowserCaret(view: EditorView) {
-  const { anchorNode, anchorOffset, isCollapsed } = window.getSelection() ?? {};
-  if (!anchorNode || !isCollapsed || !view.dom.contains(anchorNode)) return;
-  const caret = view.posAtDOM(anchorNode, anchorOffset ?? 0);
+function browserSelection(view: EditorView): Selection {
   const { selection, doc } = view.state;
-  if (caret < 0 || (selection.empty && selection.from === caret)) return;
-  if (!(selection instanceof TextSelection)) return;
-  view.dispatch(view.state.tr.setSelection(Selection.near(doc.resolve(caret))));
+  const { anchorNode, anchorOffset, isCollapsed } = window.getSelection() ?? {};
+  if (
+    !(selection instanceof TextSelection) ||
+    !anchorNode ||
+    !isCollapsed ||
+    !view.dom.contains(anchorNode)
+  ) {
+    return selection;
+  }
+  const caret = view.posAtDOM(anchorNode, anchorOffset ?? 0);
+  if (caret < 0 || (selection.empty && selection.from === caret)) {
+    return selection;
+  }
+  return Selection.near(doc.resolve(caret));
+}
+
+/** Brings the editor's caret to where the browser already shows it. */
+function syncSelection(view: EditorView, selection: Selection) {
+  if (selection.eq(view.state.selection)) return;
+  view.dispatch(view.state.tr.setSelection(selection));
+}
+
+function hasDetails(doc: ProseMirrorNode): boolean {
+  let found = false;
+  doc.forEach((node) => {
+    found ||= node.type.name === DETAILS_NODE;
+  });
+  return found;
 }
 
 /** Moves the caret out of the summary and into the (opened) body. */
@@ -350,20 +445,14 @@ function isDetailsBody($pos: ResolvedPos, depth: number): boolean {
 }
 
 /**
- * Backspace at a details boundary moves the caret instead of merging text
- * across it, which would take the block apart.
+ * Where Backspace at `$from` would cross a details boundary: the depth of the
+ * container whose edge it is, or null when it would not. The start of a list
+ * or a quote that touches the boundary counts.
  */
-function backspaceAtBoundary(editor: Editor): boolean {
-  readBrowserCaret(editor.view);
-  const { state } = editor;
-  const { $from, empty } = state.selection;
-  if (!empty || !$from.parent.isTextblock || $from.parentOffset > 0) {
-    return false;
-  }
-  if (summaryDetailsPos($from) !== null) return true;
+function boundaryDepthBefore($from: ResolvedPos): number | null {
+  if (!$from.parent.isTextblock || $from.parentOffset > 0) return null;
+  if (summaryDetailsPos($from) !== null) return $from.depth - 1;
 
-  // At the very start of a list or a quote that touches the boundary, the text
-  // leaves that wrapper first. Left to the browser it would jump the boundary.
   let depth = $from.depth - 1;
   while (
     depth > 0 &&
@@ -372,12 +461,33 @@ function backspaceAtBoundary(editor: Editor): boolean {
   ) {
     depth -= 1;
   }
-  const outerIndex = $from.index(depth);
+  const index = $from.index(depth);
   const touchesBoundary =
-    outerIndex === 0
+    index === 0
       ? isDetailsBody($from, depth)
-      : $from.node(depth).child(outerIndex - 1).type.name === DETAILS_NODE;
-  if (touchesBoundary && depth < $from.depth - 1) {
+      : $from.node(depth).child(index - 1).type.name === DETAILS_NODE;
+  return touchesBoundary ? depth : null;
+}
+
+/**
+ * Backspace at a details boundary moves the caret instead of merging text
+ * across it, which would take the block apart.
+ */
+function backspaceAtBoundary(editor: Editor): boolean {
+  if (!hasDetails(editor.state.doc)) return false;
+  const caret = browserSelection(editor.view);
+  if (!caret.empty) return false;
+  const depth = boundaryDepthBefore(caret.$from);
+  if (depth === null) return false;
+
+  syncSelection(editor.view, caret);
+  const { state } = editor;
+  const { $from } = state.selection;
+  if (summaryDetailsPos($from) !== null) return true;
+
+  // The text leaves its list or quote first. Left to the browser it would jump
+  // the boundary.
+  if (depth < $from.depth - 1) {
     const wrapper = $from.node(-1).type;
     if (wrapper.name === "listItem" || wrapper.name === "taskItem") {
       editor.commands.liftListItem(wrapper);
@@ -389,14 +499,16 @@ function backspaceAtBoundary(editor: Editor): boolean {
 
   const container = $from.node($from.depth - 1);
   const index = $from.index($from.depth - 1);
-  if (container.type.name === DETAILS_CONTENT_NODE && index === 0) {
+  if (index === 0) {
     const summaryEnd = $from.before($from.depth - 1) - 1;
     return placeCaret(editor, TextSelection.create(state.doc, summaryEnd));
   }
 
-  const before = index > 0 ? container.child(index - 1) : null;
-  if (before?.type.name !== DETAILS_NODE) return false;
-  const selection = endOfVisibleDetails(state, before, $from.before());
+  const selection = endOfVisibleDetails(
+    state,
+    container.child(index - 1),
+    $from.before(),
+  );
   // An empty paragraph goes, as Backspace would do after any other block.
   const isLast = index === container.childCount - 1;
   if ($from.parent.content.size === 0 && !isLast) {
@@ -408,35 +520,45 @@ function backspaceAtBoundary(editor: Editor): boolean {
   return placeCaret(editor, selection);
 }
 
-/** The same for Delete, at the end of a block. */
-function deleteAtBoundary(editor: Editor): boolean {
-  readBrowserCaret(editor.view);
-  const { state } = editor;
-  const { $from, empty } = state.selection;
+/**
+ * What Delete at `$from` runs into: the position of the next details block,
+ * `"edge"` at the end of a summary or a body, or null for no boundary.
+ */
+function boundaryAfter($from: ResolvedPos): number | "edge" | null {
   if (
-    !empty ||
     !$from.parent.isTextblock ||
     $from.parentOffset < $from.parent.content.size
   ) {
-    return false;
+    return null;
   }
-  if (summaryDetailsPos($from) !== null) return true;
+  if (summaryDetailsPos($from) !== null) return "edge";
 
   // Climb while the caret is at the very end of each container.
   for (let depth = $from.depth - 1; depth >= 0; depth -= 1) {
     const container = $from.node(depth);
     const index = $from.index(depth);
     if (index < container.childCount - 1) {
-      const after = container.child(index + 1);
-      if (after.type.name !== DETAILS_NODE) return false;
-      return placeCaret(
-        editor,
-        TextSelection.create(state.doc, $from.after(depth + 1) + 2),
-      );
+      return container.child(index + 1).type.name === DETAILS_NODE
+        ? $from.after(depth + 1)
+        : null;
     }
-    if (container.type.name === DETAILS_CONTENT_NODE) return true;
+    if (container.type.name === DETAILS_CONTENT_NODE) return "edge";
   }
-  return false;
+  return null;
+}
+
+/** The same for Delete, at the end of a block. */
+function deleteAtBoundary(editor: Editor): boolean {
+  if (!hasDetails(editor.state.doc)) return false;
+  const caret = browserSelection(editor.view);
+  if (!caret.empty) return false;
+  const boundary = boundaryAfter(caret.$from);
+  if (boundary === null) return false;
+
+  syncSelection(editor.view, caret);
+  return boundary === "edge"
+    ? true
+    : placeCaret(editor, TextSelection.create(editor.state.doc, boundary + 2));
 }
 
 export const Details = Node.create({
@@ -539,7 +661,7 @@ export const Details = Node.create({
         if (target?.closest("a, [data-comment-ids], .critic-change")) return;
         // The editor may not have read the browser's new caret yet, and the
         // flip would put the old one back.
-        if (view.editable) readBrowserCaret(view);
+        if (view.editable) syncSelection(view, browserSelection(view));
         flip();
       });
 
@@ -576,7 +698,7 @@ export const Details = Node.create({
   priority: 1000,
 
   addProseMirrorPlugins() {
-    return [createDetailsViewPlugin()];
+    return [createDetailsViewPlugin(), createDetailsSplitGuard()];
   },
 });
 

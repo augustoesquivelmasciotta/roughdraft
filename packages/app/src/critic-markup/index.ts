@@ -58,6 +58,15 @@ import {
   writeReviewEndmatter,
 } from "../review-endmatter";
 import {
+  attributeMetadataBlockPattern,
+  criticAdditionPattern,
+  criticCommentAnchorPattern,
+  criticCommentBlockPattern,
+  criticDeletionPattern,
+  criticSubstitutionPattern,
+  matchMarker,
+} from "./markers";
+import {
   buildSourceSnapshot,
   type MarkdownSourceSnapshot,
   type SnapshotTokenInput,
@@ -188,58 +197,6 @@ const criticDelimiterEscapePattern =
   /\\|\{==|==\}|\{>>|<<\}|\{\+\+|\+\+\}|\{--|--\}|\{~~|~~\}|~>/g;
 const criticDelimiterUnescapePattern =
   /\\(\\|\{==|==\}|\{>>|<<\}|\{\+\+|\+\+\}|\{--|--\}|\{~~|~~\}|~>)/g;
-// Scanning for a marker's closing delimiter treats a backslash as covering the
-// character after it, which is what makes an escaped delimiter literal. A
-// document written before escaping existed can end a marker's text with a bare
-// backslash, and that scan reads it as escaping the close. Each marker
-// therefore has a legacy form as well, which reads every backslash as ordinary
-// text, tried when the escape-aware form does not match. Both forms come from
-// one shape so they cannot drift.
-//
-// What bounds the escape-aware form is that a marker's text cannot contain an
-// unescaped opening delimiter: an unescaped opener is another marker starting,
-// so the text ended before it. Without that bound the scan ran on to a later
-// marker's closing delimiter and the first marker swallowed everything between,
-// taking the marker in between with it. The bound never fires on a document
-// this format wrote, because every opener in its marker text is escaped.
-const markerOpenerAlternatives = String.raw`\{==|\{>>|\{\+\+|\{--|\{~~`;
-const markerTextAtom = String.raw`(?:\\[\s\S]|(?!${markerOpenerAlternatives})[^\\])`;
-const legacyMarkerTextAtom = String.raw`[\s\S]`;
-
-interface MarkerPattern {
-  escaped: RegExp;
-  legacy: RegExp;
-}
-
-function markerPattern(build: (textAtom: string) => string): MarkerPattern {
-  return {
-    escaped: new RegExp(build(markerTextAtom)),
-    legacy: new RegExp(build(legacyMarkerTextAtom)),
-  };
-}
-
-function matchMarker(src: string, pattern: MarkerPattern) {
-  return src.match(pattern.escaped) ?? src.match(pattern.legacy);
-}
-
-const criticCommentAnchorPattern = markerPattern(
-  (text) => String.raw`^\{==(${text}+?)==\}`,
-);
-const criticCommentBlockPattern = markerPattern(
-  (text) =>
-    String.raw`^\{>>(${text}*?)<<\}(?:(\{@([\s\S]+?)@\})|(\{(?:\s*[A-Za-z][A-Za-z0-9_-]*="(?:\\[\s\S]|[^"\\])*")+\s*\})|(\{#[A-Za-z][A-Za-z0-9_-]*\}))?`,
-);
-const criticAdditionPattern = markerPattern(
-  (text) => String.raw`^\{\+\+(${text}+?)\+\+\}`,
-);
-const criticDeletionPattern = markerPattern(
-  (text) => String.raw`^\{--(${text}+?)--\}`,
-);
-const criticSubstitutionPattern = markerPattern(
-  (text) => String.raw`^\{~~(${text}+?)~>(${text}+?)~~\}`,
-);
-const attributeMetadataBlockPattern =
-  /^\{(?:\s*[A-Za-z][A-Za-z0-9_-]*="(?:\\[\s\S]|[^"\\])*")+\s*\}/;
 const metadataAttributePattern =
   /([A-Za-z][A-Za-z0-9_-]*)="((?:\\[\s\S]|[^"\\])*)"/g;
 const metadataReferencePattern = /^\{#([A-Za-z][A-Za-z0-9_-]*)\}$/;
@@ -1192,17 +1149,18 @@ function createCriticMarked(
           // The body is lexed as a document of its own, whatever holds it.
           const { top } = this.lexer.state;
           this.lexer.state.top = true;
-          const summaryTokens = this.lexer.inline(source.summary);
-          const tokens = this.lexer.blockTokens(protectedBody, []);
-          this.lexer.state.top = top;
-          return {
-            type: "detailsBlock",
-            raw: placeholder.raw,
-            source,
-            protectedBody,
-            summaryTokens,
-            tokens,
-          } satisfies DetailsBlockToken;
+          try {
+            return {
+              type: "detailsBlock",
+              raw: placeholder.raw,
+              source,
+              protectedBody,
+              summaryTokens: this.lexer.inline(source.summary),
+              tokens: this.lexer.blockTokens(protectedBody, []),
+            } satisfies DetailsBlockToken;
+          } finally {
+            this.lexer.state.top = top;
+          }
         },
         renderer(this: RendererThis, token: Tokens.Generic) {
           const details = token as DetailsBlockToken;

@@ -254,7 +254,12 @@ type Piece =
       slotAfter: number;
     };
 
-const selfDelimitingTypes = new Set(["heading", "codeBlock", "horizontalRule"]);
+const selfDelimitingTypes = new Set([
+  "heading",
+  "codeBlock",
+  "horizontalRule",
+  "details",
+]);
 
 /**
  * Block contents never end with a line break (it belongs to the separator),
@@ -382,6 +387,7 @@ export function serializeWithSourceSnapshot(options: {
   let output = slotText(0);
   let previousType: string | null = null;
   let previousSlotAfter = 0;
+  let previousBlock: number | null = null;
   let wroteAnything = false;
 
   const writeSeparatorBefore = (slotBefore: number, nextType: string) => {
@@ -402,10 +408,16 @@ export function serializeWithSourceSnapshot(options: {
     if (piece.kind === "block") {
       const block = snapshot.blocks[piece.block];
       if (!block) continue;
-      writeSeparatorBefore(piece.block, block.firstType);
+      if (previousBlock !== null && previousBlock === piece.block - 1) {
+        // Both neighbours are as they were read, so the gap is too.
+        output += slotText(piece.block);
+      } else {
+        writeSeparatorBefore(piece.block, block.firstType);
+      }
       output += block.source;
       previousType = block.lastType;
       previousSlotAfter = piece.block + 1;
+      previousBlock = piece.block;
       wroteAnything = true;
       continue;
     }
@@ -424,18 +436,35 @@ export function serializeWithSourceSnapshot(options: {
       continue;
     }
 
+    // Neighbours that were each edited in place keep the gap between them.
+    const replaced = snapshot.blocks.slice(piece.slotBefore, piece.slotAfter);
+    const editedInPlace =
+      replaced.length === serialized.length &&
+      replaced.every(
+        (block, blockIndex) =>
+          block.nodeEnd - block.nodeStart === 1 &&
+          block.firstType === serialized[blockIndex]?.node.type,
+      );
+
     serialized.forEach((entry, entryIndex) => {
       const type = entry.node.type ?? "paragraph";
       if (entryIndex === 0) {
         writeSeparatorBefore(piece.slotBefore, type);
       } else {
-        output += "\n\n";
+        output += editedInPlace
+          ? joinSeparator(
+              slotText(piece.slotBefore + entryIndex),
+              previousType,
+              type,
+            )
+          : "\n\n";
       }
       output += entry.markdown;
       previousType = type;
       wroteAnything = true;
     });
     previousSlotAfter = piece.slotAfter;
+    previousBlock = null;
   }
 
   if (!wroteAnything) {

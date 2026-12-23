@@ -182,7 +182,7 @@ test.describe("a details block in rich text", () => {
     );
   });
 
-  test("suggests inside the block and stays readable in viewing mode", async ({
+  test("suggests and undoes inside the block, and viewing mode only reads it @smoke", async ({
     page,
   }) => {
     const filePath = writeProjectFile(projectDir, "tasks.md", markdown);
@@ -196,6 +196,12 @@ test.describe("a details block in rich text", () => {
     await body.getByText("Fix the note").click();
     await page.keyboard.press("End");
     await page.keyboard.type(" soon");
+    // Ctrl: Desktop Chrome emulates Windows. Before the autosave, since a redo
+    // right after one can be lost, in any text.
+    await page.keyboard.press("Control+z");
+    await expect(body).not.toContainText("soon");
+    await page.keyboard.press("Control+Shift+z");
+    await expect(body).toContainText("Fix the note soon");
     await expect.poll(saved).toMatch(/- Fix the note ?\{\+\+ ?soon\+\+\}/);
 
     const beforeViewing = saved();
@@ -205,6 +211,11 @@ test.describe("a details block in rich text", () => {
     await expect(body).toBeHidden();
     await block.getByTestId("details-summary").click();
     await expect(body).toBeVisible();
+    await body.getByText("Keep the timer").click();
+    await page.keyboard.type("nope");
+    await page.keyboard.press("Backspace");
+    await expect(body).not.toContainText("nope");
+    await expect(documentSaveStatus(page)).not.toContainText(/unsaved/i);
     expect(saved()).toBe(beforeViewing);
   });
 });

@@ -7,6 +7,8 @@
  * `<details>` tags or HTML comments as literal text.
  */
 
+import { maskCriticMarkup } from "./critic-markup/markers";
+
 export interface FencedCodeRange {
   /** Offset of the first character of the opening fence line. */
   start: number;
@@ -134,10 +136,11 @@ export interface MarkdownBlockSpan {
  * Finds `<details>` blocks that start at the beginning of a line outside
  * fenced code. Nested `<details>` and fenced code inside the block are
  * respected, so a `</details>` line inside a fenced diff does not end the
- * block early. Blocks without a matching close are ignored.
+ * block early. Neither does one in the words of a comment or a suggestion.
+ * Blocks without a matching close are ignored.
  */
 export function findDetailsBlocks(markdown: string): MarkdownBlockSpan[] {
-  const lines = splitLines(markdown);
+  const lines = splitLines(maskCriticMarkup(markdown));
   const blocks: MarkdownBlockSpan[] = [];
   let index = 0;
 

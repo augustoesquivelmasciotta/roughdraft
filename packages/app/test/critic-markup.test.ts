@@ -62,6 +62,18 @@ describe("CriticMarkup comments", () => {
     ).toBe(false);
     expect(
       criticMarkdownHasReviewRail(
+        'This is {==anchored text==}{>>a threaded comment<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}.\n',
+      ),
+    ).toBe(true);
+    expect(criticMarkdownHasReviewRail("This is {++inserted++} text.\n")).toBe(
+      true,
+    );
+  });
+
+  // Details text is editable, so review markup in it is live, as outside.
+  it("counts CriticMarkup inside a details block as live review content", () => {
+    expect(
+      criticMarkdownHasReviewRail(
         [
           "<details>",
           "<summary>Commented section</summary>",
@@ -73,15 +85,6 @@ describe("CriticMarkup comments", () => {
         ].join("\n"),
       ),
     ).toBe(true);
-
-    expect(
-      criticMarkdownHasReviewRail(
-        'This is {==anchored text==}{>>a threaded comment<<}{id="c1" by="user" at="2026-04-23T18:00:00.000Z"}.\n',
-      ),
-    ).toBe(true);
-    expect(criticMarkdownHasReviewRail("This is {++inserted++} text.\n")).toBe(
-      true,
-    );
   });
 
   it("round-trips a highlighted comment anchor", () => {

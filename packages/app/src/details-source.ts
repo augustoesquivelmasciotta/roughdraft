@@ -1,3 +1,5 @@
+import { maskCriticMarkup } from "./critic-markup/markers";
+
 /**
  * A `<details>` block split into the parts rich text edits (the summary's
  * text and the body's markdown) and the HTML around them, which is written
@@ -41,18 +43,21 @@ export function parseDetailsSource(source: string): DetailsSource | null {
   const head = opening[0];
   const rest = block.slice(head.length);
 
-  const close = rest.match(summaryClosePattern);
+  // Tags in the words of a comment are not tags.
+  const readable = maskCriticMarkup(block, "comments").slice(head.length);
+  const close = readable.match(summaryClosePattern);
   if (close?.index === undefined) return null;
   const summary = rest.slice(0, close.index);
+  const summaryHtml = readable.slice(0, close.index);
   if (/\n[ \t]*\n/.test(summary)) return null;
   const summaryTags = [
     ...new Set(
-      [...summary.matchAll(plainFormattingTagPattern)].map((match) =>
+      [...summaryHtml.matchAll(plainFormattingTagPattern)].map((match) =>
         (match[1] ?? "").toLowerCase(),
       ),
     ),
   ];
-  if (/<[a-z/!?]/i.test(summary.replace(plainFormattingTagPattern, ""))) {
+  if (/<[a-z/!?]/i.test(summaryHtml.replace(plainFormattingTagPattern, ""))) {
     return null;
   }
 
