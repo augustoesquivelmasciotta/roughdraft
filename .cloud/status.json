@@ -1,1 +1,13 @@
-{"state": "working", "summary": "started", "updated_at": "2026-12-23T21:53:22Z"}
+{
+  "state": "done",
+  "summary": "From this repo there is no good reason to keep two review systems. Roughdraft already shows interactive HTML pages with working buttons, but it never learns the result: no done, saved/not saved, watch, follow-up or automatic close for HTML. The findings file has the smallest design with sizes and order, and two existing security holes to close first.",
+  "checks": [
+    {"command": "pnpm build", "result": "passed"},
+    {"command": "vitest run tab-pages, tab-windows, review-events (packages/server)", "result": "108 passed"},
+    {"command": "playwright test tab-html (temporary config pointing at the preinstalled Chromium, removed afterwards)", "result": "3 passed; with the repo's own config all 3 failed only because its pinned browser is not installed here"},
+    {"command": "own browser probe of a built server on an isolated home and port", "result": "ran to the end; its results are the items marked [ran] in the findings"},
+    {"command": "roughdraft tabs add page.html with no window opened, listed again after 32 s", "result": "tab forgotten and not queued"}
+  ],
+  "files": ["revisiones/2026-12-23-unificar-revisiones-roughdraft.md", ".cloud/status.json"],
+  "updated_at": "2026-12-23T21:57:35Z"
+}
