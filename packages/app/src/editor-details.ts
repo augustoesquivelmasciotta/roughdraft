@@ -47,7 +47,7 @@ type DetailsViewMeta =
   | { type: "set-open"; pos: number; open: boolean }
   | { type: "reveal"; pos: number };
 
-export const detailsViewPluginKey = new PluginKey<DetailsViewState>(
+const detailsViewPluginKey = new PluginKey<DetailsViewState>(
   "roughdraftDetailsView",
 );
 
