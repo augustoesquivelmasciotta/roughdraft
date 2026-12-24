@@ -14,6 +14,7 @@ import {
   shouldLatchDocumentChangedSinceOpen,
 } from "../src/DocumentWorkspace";
 import type { DocumentSaveState } from "../src/PageCard";
+import { REVIEW_CLOSE_DELAY_MS } from "../src/review-finish";
 import type {
   CompleteReviewOptions,
   CompleteReviewResult,
@@ -849,6 +850,7 @@ describe("review handoff watcher affordance", () => {
     await act(async () => {
       root.unmount();
     });
+    vi.useRealTimers();
     container.remove();
     document.body.replaceChildren();
     vi.restoreAllMocks();
@@ -1195,8 +1197,8 @@ describe("review handoff watcher affordance", () => {
 
     expect(onCompleteReview).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Sent");
-    // A delivered handoff closes the window instead of showing the popup.
-    expect(closeWindow).toHaveBeenCalledTimes(1);
+    // A delivered handoff does not show the popup: the window closes soon.
+    expect(closeWindow).not.toHaveBeenCalled();
     expect(queryByTestId(document.body, "review-handoff-status")).toBeNull();
 
     await click(getByTestId(container, "review-handoff-button"));
@@ -1256,8 +1258,14 @@ describe("review handoff watcher affordance", () => {
 
     await click(getByTestId(document.body, "review-handoff-close-window"));
 
-    expect(closeWindow).toHaveBeenCalledTimes(2);
+    expect(closeWindow).toHaveBeenCalledTimes(1);
   });
+
+  async function advance(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  }
 
   async function handOffAndCloseWindow(
     closeOrcaTab: NonNullable<StorageBackend["closeOrcaTab"]>,
@@ -1274,10 +1282,9 @@ describe("review handoff watcher affordance", () => {
       closeOrcaTab,
     });
     // The handoff itself closes the window: no button to click.
+    vi.useFakeTimers();
     await click(getByTestId(container, "review-handoff-button"));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    });
+    await advance(REVIEW_CLOSE_DELAY_MS + 250);
   }
 
   it("asks Roughdraft to close the Orca tab when the window stays open", async () => {
@@ -1313,10 +1320,12 @@ describe("review handoff watcher affordance", () => {
       closeOrcaTab,
     });
 
+    vi.useFakeTimers();
     await click(getByTestId(container, "review-handoff-button"));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    });
+    // The finished review stays on screen for a moment first.
+    await advance(REVIEW_CLOSE_DELAY_MS - 50);
+    expect(closeWindow).not.toHaveBeenCalled();
+    await advance(300);
 
     expect(closeWindow).toHaveBeenCalledTimes(1);
     expect(closeOrcaTab).toHaveBeenCalledWith(window.location.href);
@@ -1343,10 +1352,9 @@ describe("review handoff watcher affordance", () => {
       closeOrcaTab,
     });
 
+    vi.useFakeTimers();
     await click(getByTestId(container, "review-handoff-button"));
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    });
+    await advance(REVIEW_CLOSE_DELAY_MS + 250);
 
     expect(getByTestId(document.body, "review-handoff-status")).toBeDefined();
     expect(closeWindow).not.toHaveBeenCalled();

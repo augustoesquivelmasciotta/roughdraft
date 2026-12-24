@@ -4,14 +4,17 @@ import { closeOrcaTabOnServer } from "./api-backend";
 import { getPathLeaf, TAB_WINDOW_PATH } from "./app-navigation";
 import { isApplePlatform } from "./comment-shortcuts";
 import { Button } from "./components/ui/button";
+import { HtmlTab } from "./HtmlTab";
 import { cn } from "./lib/utils";
-import { buildHtmlFrame } from "./tab-frame";
+import { type PageRoundView, sendPageRoundEvent } from "./page-round";
+import { REVIEW_CLOSE_DELAY_MS } from "./review-finish";
 import {
   BlockingMark,
   TabPanel,
   TabPanelToggle,
   TabStateMark,
 } from "./TabPanel";
+import { buildHtmlFrame } from "./tab-frame";
 import {
   getDocumentFileTitle,
   isBlockingTitle,
@@ -32,8 +35,7 @@ import {
   type TabWindowCommand,
 } from "./tab-window-client";
 
-/** How long a finished tab shows its check mark before it goes away. */
-export const TAB_DONE_LINGER_MS = 1200;
+const DEFAULT_PAGE_ANSWER_TIMEOUT_MS = 30_000;
 
 interface TabEntry {
   path: string;
@@ -42,6 +44,8 @@ interface TabEntry {
   since: string | null;
   done: boolean;
   openThreads: number;
+  /** Moves when a finished document is opened again: its frame starts anew. */
+  visit?: number;
 }
 
 interface TabWindowLocationState {
@@ -221,7 +225,17 @@ export function TabWindow() {
   const activePathRef = useRef(activePath);
   activePathRef.current = activePath;
   const hadTabsRef = useRef(tabs.length > 0);
-  const lingerTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  /** The tabs about to close after their review was finished, by path. */
+  const lingerTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map(),
+  );
+  const [pages, setPages] = useState<Record<string, PageRoundView>>({});
+  const pagesRef = useRef(pages);
+  const [pageAnswerTimeoutMs, setPageAnswerTimeoutMs] = useState(
+    DEFAULT_PAGE_ANSWER_TIMEOUT_MS,
+  );
+  const metadataRef = useRef(metadata);
+  metadataRef.current = metadata;
 
   const panelOpenRef = useRef(panelOpen);
   panelOpenRef.current = panelOpen;
@@ -255,7 +269,19 @@ export function TabWindow() {
     );
   }, []);
 
-  const removeTab = useCallback((path: string, _finished: boolean) => {
+  const cancelLinger = useCallback((path: string) => {
+    const timer = lingerTimersRef.current.get(path);
+    if (timer === undefined) return false;
+    clearTimeout(timer);
+    lingerTimersRef.current.delete(path);
+    return true;
+  }, []);
+
+  const removeTab = useCallback((path: string) => {
+    const timer = lingerTimersRef.current.get(path);
+    if (timer !== undefined) clearTimeout(timer);
+    lingerTimersRef.current.delete(path);
+    delete pagesRef.current[path];
     const remaining = tabsRef.current.filter((tab) => tab.path !== path);
     tabsRef.current = remaining;
     setTabs(remaining);
@@ -271,6 +297,62 @@ export function TabWindow() {
       }
     }
   }, []);
+
+  const lingerThenRemove = useCallback(
+    (path: string) => {
+      if (lingerTimersRef.current.has(path)) return;
+      lingerTimersRef.current.set(
+        path,
+        setTimeout(() => removeTab(path), REVIEW_CLOSE_DELAY_MS),
+      );
+    },
+    [removeTab],
+  );
+
+  /** The reviewer closes a tab: an unfinished page is thereby dismissed. */
+  const closeByReviewer = useCallback(
+    (path: string) => {
+      const round = metadataRef.current[path]?.round;
+      if (round !== undefined) {
+        // The server leaves a finished round as it is.
+        sendPageRoundEvent(path, round, "dismissed").catch((error) => {
+          console.error("Failed to record the closed page:", error);
+        });
+      }
+      removeTab(path);
+    },
+    [removeTab],
+  );
+
+  /** Takes a page's record in: a saved round closes its tab, unless told not to. */
+  const receivePage = useCallback(
+    (path: string, page: PageRoundView) => {
+      if (!tabsRef.current.some((tab) => tab.path === path)) return;
+      const known = pagesRef.current[path];
+      // A poll that was under way may bring what is no longer so.
+      if (known && page.sequence < known.sequence) return;
+      pagesRef.current = { ...pagesRef.current, [path]: page };
+      setPages(pagesRef.current);
+
+      const saved = page.state === "saved";
+      setTabs((current) =>
+        current.some((tab) => tab.path === path && tab.done !== saved)
+          ? current.map((tab) =>
+              tab.path === path ? { ...tab, done: saved } : tab,
+            )
+          : current,
+      );
+      if (saved && !page.keepOpen && !page.viewOnly) lingerThenRemove(path);
+      else cancelLinger(path);
+
+      // Another round, or another server, than the frame was loaded for.
+      const loaded = metadataRef.current[path]?.round;
+      if (loaded !== undefined && loaded !== page.round) {
+        setRevision((value) => value + 1);
+      }
+    },
+    [cancelLinger, lingerThenRemove],
+  );
 
   const handleDelivered = useCallback(
     (path: string) => {
@@ -288,13 +370,9 @@ export function TabWindow() {
       );
       if (next && activePathRef.current === path) activate(next);
 
-      const timer = setTimeout(() => {
-        lingerTimersRef.current.delete(timer);
-        removeTab(path, true);
-      }, TAB_DONE_LINGER_MS);
-      lingerTimersRef.current.add(timer);
+      lingerThenRemove(path);
     },
-    [activate, removeTab],
+    [activate, lingerThenRemove],
   );
 
   const applyCommands = useCallback(
@@ -319,18 +397,35 @@ export function TabWindow() {
           const first = entries[0];
           if (first && !activePathRef.current) activate(first.path);
         } else if (command.type === "focus") {
-          if (tabsRef.current.some((tab) => tab.path === command.path)) {
-            activate(command.path);
-            if (isHtmlDocument(command.path)) setRevision((value) => value + 1);
+          const { path } = command;
+          if (!tabsRef.current.some((tab) => tab.path === path)) {
+            // It closed itself while the command was on its way.
+            tabsRef.current = [
+              ...tabsRef.current,
+              { path, label: null, since: null, done: false, openThreads: 0 },
+            ];
+            setTabs(tabsRef.current);
+          } else if (!isHtmlDocument(path) && cancelLinger(path)) {
+            setTabs((current) =>
+              current.map((tab) =>
+                tab.path === path
+                  ? { ...tab, done: false, visit: (tab.visit ?? 0) + 1 }
+                  : tab,
+              ),
+            );
           }
+          activate(path);
+          if (isHtmlDocument(path)) setRevision((value) => value + 1);
+        } else if (command.type === "refresh") {
+          setRevision((value) => value + 1);
         } else if (command.type === "close") {
           if (tabsRef.current.some((tab) => tab.path === command.path)) {
-            removeTab(command.path, false);
+            removeTab(command.path);
           }
         }
       }
     },
-    [activate, removeTab],
+    [activate, cancelLinger, removeTab],
   );
 
   // Poll the server: report the tabs, apply the commands it hands back.
@@ -352,6 +447,12 @@ export function TabWindow() {
         );
         if (!stopped) {
           applyCommands(result.commands);
+          for (const [path, page] of Object.entries(result.pages)) {
+            receivePage(path, page);
+          }
+          if (result.pageAnswerTimeoutMs !== null) {
+            setPageAnswerTimeoutMs(result.pageAnswerTimeoutMs);
+          }
         }
       } catch (error) {
         console.error("Failed to poll the Roughdraft tab window:", error);
@@ -364,7 +465,7 @@ export function TabWindow() {
       stopped = true;
       if (timer) clearTimeout(timer);
     };
-  }, [applyCommands, initial.windowId]);
+  }, [applyCommands, initial.windowId, receivePage]);
 
   // Messages from the documents' iframes.
   useEffect(() => {
@@ -410,7 +511,7 @@ export function TabWindow() {
   useEffect(() => {
     const timers = lingerTimersRef.current;
     return () => {
-      for (const timer of timers) clearTimeout(timer);
+      for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
     };
   }, []);
@@ -450,7 +551,7 @@ export function TabWindow() {
           activePath={activePath}
           shortcut={panelShortcut}
           onActivate={activate}
-          onClose={(path) => removeTab(path, false)}
+          onClose={closeByReviewer}
           onToggle={togglePanel}
         />
       ) : null}
@@ -506,7 +607,7 @@ export function TabWindow() {
                       size="icon-xs"
                       aria-label={`Close ${name}`}
                       data-testid={`tab-window-close-${tab.path}`}
-                      onClick={() => removeTab(tab.path, false)}
+                      onClick={() => closeByReviewer(tab.path)}
                     >
                       <X />
                     </Button>
@@ -537,21 +638,25 @@ export function TabWindow() {
               );
               if (isHtmlDocument(tab.path)) {
                 const frame = buildHtmlFrame(tab.path, metadata[tab.path]);
+                const round = metadata[tab.path]?.round ?? null;
                 return frame ? (
-                  <iframe
-                    key={`${tab.path}\n${frame.src}`}
-                    data-testid={`tab-window-frame-${tab.path}`}
+                  <HtmlTab
+                    key={`${tab.path}\n${frame.src}\n${round}`}
+                    path={tab.path}
                     title={title}
-                    src={frame.src}
-                    sandbox={frame.sandbox}
-                    allow="clipboard-read; clipboard-write"
-                    className={cn(className, "bg-white")}
+                    frame={frame}
+                    round={round}
+                    page={pages[tab.path] ?? null}
+                    answerTimeoutMs={pageAnswerTimeoutMs}
+                    active={tab.path === activePath}
+                    revision={revision}
+                    onPageChange={(page) => receivePage(tab.path, page)}
                   />
                 ) : null;
               }
               return (
                 <iframe
-                  key={tab.path}
+                  key={`${tab.path}\n${tab.visit ?? 0}`}
                   data-testid={`tab-window-frame-${tab.path}`}
                   title={title}
                   src={buildTabFrameUrl(tab.path, tab.label, tab.since)}

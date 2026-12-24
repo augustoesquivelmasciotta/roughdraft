@@ -1,3 +1,5 @@
+import type { PageRoundView } from "./page-round";
+
 /** What a tab window tells the server about one of its tabs, on every poll. */
 export interface TabWindowTabState {
   path: string;
@@ -13,6 +15,8 @@ export type TabWindowCommand =
       tabs: { path: string; label?: string | null; since?: string | null }[];
     }
   | { type: "focus"; path: string }
+  /** Ask again where an HTML page loads from, without bringing it forward. */
+  | { type: "refresh"; path: string }
   | { type: "close"; path: string };
 
 export interface TabWindowQueueState {
@@ -23,6 +27,9 @@ export interface TabWindowQueueState {
 export interface TabWindowPollResult {
   commands: TabWindowCommand[];
   queue: TabWindowQueueState;
+  /** The rounds of the window's HTML pages, by path. */
+  pages: Record<string, PageRoundView>;
+  pageAnswerTimeoutMs: number | null;
 }
 
 export const TAB_WINDOW_POLL_INTERVAL_MS = 1500;
@@ -42,6 +49,8 @@ export async function pollTabWindow(
   const payload = (await res.json()) as {
     commands?: unknown;
     queue?: { count?: unknown; releaseAt?: unknown } | null;
+    pages?: Record<string, PageRoundView> | null;
+    pageAnswerTimeoutMs?: unknown;
   };
   const commands = Array.isArray(payload.commands)
     ? (payload.commands as TabWindowCommand[]).filter(isTabWindowCommand)
@@ -55,6 +64,11 @@ export async function pollTabWindow(
           ? payload.queue.releaseAt
           : null,
     },
+    pages: payload.pages ?? {},
+    pageAnswerTimeoutMs:
+      typeof payload.pageAnswerTimeoutMs === "number"
+        ? payload.pageAnswerTimeoutMs
+        : null,
   };
 }
 
@@ -63,6 +77,8 @@ export interface TabDocumentMetadata {
   path: string;
   /** The server an HTML page is framed from; absent when Roughdraft serves it. */
   backend?: string;
+  /** The round of an HTML page with a server of its own. */
+  round?: number;
   title: string | null;
   blocking: boolean;
 }
@@ -91,7 +107,9 @@ function isTabWindowCommand(value: unknown): value is TabWindowCommand {
   const command = value as Record<string, unknown>;
   if (command.type === "add") return Array.isArray(command.tabs);
   return (
-    (command.type === "focus" || command.type === "close") &&
+    (command.type === "focus" ||
+      command.type === "refresh" ||
+      command.type === "close") &&
     typeof command.path === "string"
   );
 }

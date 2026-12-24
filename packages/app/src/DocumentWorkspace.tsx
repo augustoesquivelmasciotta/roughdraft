@@ -51,6 +51,11 @@ import {
   PageCard,
 } from "./PageCard";
 import { RobotsHighFiveToy } from "./RobotsHighFiveToy";
+import {
+  REVIEW_CLOSE_DELAY_MS,
+  REVIEW_DONE_LABEL,
+  REVIEW_FINISH_BUTTON_CLASS,
+} from "./review-finish";
 import { readLastHandoffAt, writeLastHandoffAt } from "./review-navigation";
 import {
   type CompleteReviewOptions,
@@ -462,7 +467,7 @@ export function getReviewHandoffButtonLabel({
       : reviewHandoffState === "error" || reviewHandoffState === "undelivered"
         ? "Not sent"
         : documentChangedSinceOpen
-          ? "I'm done"
+          ? REVIEW_DONE_LABEL
           : "Approve";
 }
 
@@ -667,6 +672,7 @@ export function DocumentWorkspace({
     const documentIdentity = `${activeDocumentPath ?? ""}:${documentPage?.id ?? ""}`;
     if (!documentIdentity) return;
     documentChangeTrackingReadyRef.current = false;
+    setClosing(null);
     setReviewHandoffState("idle");
     setReviewHandoffPopoverOpen(false);
     setReviewWatcherSeen(false);
@@ -843,6 +849,32 @@ export function DocumentWorkspace({
     }
   }, [backend]);
 
+  // The finished review stays on screen for a moment, then the tab closes,
+  // unless another session opens the document again meanwhile.
+  const [closing, setClosing] = useState<{
+    reopenedNotice: DocumentReopenedNotice | null;
+  } | null>(null);
+  const reopenedNoticeRef = useRef(documentReopenedNotice);
+  reopenedNoticeRef.current = documentReopenedNotice;
+  const handleCloseWindowRef = useRef(handleCloseWindow);
+  handleCloseWindowRef.current = handleCloseWindow;
+  useEffect(() => {
+    if (!closing) return;
+    const timer = setTimeout(() => {
+      setClosing(null);
+      void handleCloseWindowRef.current();
+    }, REVIEW_CLOSE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [closing]);
+  useEffect(() => {
+    if (!documentReopenedNotice) return;
+    setClosing((current) =>
+      current && current.reopenedNotice !== documentReopenedNotice
+        ? null
+        : current,
+    );
+  }, [documentReopenedNotice]);
+
   const handleCompleteReview = useCallback(
     async (options?: CompleteReviewOptions) => {
       if (!activeDocumentPath || reviewHandoffState === "notifying") return;
@@ -889,7 +921,7 @@ export function DocumentWorkspace({
               path: getTabPathFromLocation() ?? activeDocumentPath,
             });
           } else {
-            void handleCloseWindow();
+            setClosing({ reopenedNotice: reopenedNoticeRef.current });
           }
         } else {
           setReviewWatcherCount(0);
@@ -908,7 +940,6 @@ export function DocumentWorkspace({
       activeDocumentPath,
       closeOnDelivered,
       documentCopyPath,
-      handleCloseWindow,
       onCompleteReview,
       reviewHandoffState,
     ],
@@ -1164,7 +1195,10 @@ export function DocumentWorkspace({
                   type="button"
                   data-testid="review-handoff-button"
                   size="lg"
-                  className="h-9 rounded-r-none rounded-l-[7px] border-0 bg-[#2B2420] px-3 text-sm font-bold text-white hover:bg-[#3a322b] focus-visible:ring-slate-300 disabled:opacity-100 dark:bg-slate-700 dark:text-slate-100 dark:hover:bg-slate-600 dark:focus-visible:ring-slate-600"
+                  className={cn(
+                    REVIEW_FINISH_BUTTON_CLASS,
+                    "rounded-r-none rounded-l-[7px]",
+                  )}
                   disabled={reviewHandoffButtonDisabled}
                   aria-disabled={reviewHandoffButtonDisabled || undefined}
                   aria-keyshortcuts={
@@ -1323,7 +1357,10 @@ export function DocumentWorkspace({
                               size="lg"
                               variant="outline"
                               className="mt-4 w-full rounded-[7px] text-sm font-semibold"
-                              onClick={() => void handleCloseWindow()}
+                              onClick={() => {
+                                setClosing(null);
+                                void handleCloseWindow();
+                              }}
                             >
                               Close window
                             </Button>

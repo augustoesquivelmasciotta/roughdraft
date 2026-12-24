@@ -2,11 +2,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { REVIEW_CLOSE_DELAY_MS } from "../src/review-finish";
 import {
   buildTabFrameUrl,
   buildTabWindowLocation,
   readTabWindowLocation,
-  TAB_DONE_LINGER_MS,
   TabWindow,
 } from "../src/TabWindow";
 import type {
@@ -299,7 +299,7 @@ describe("tab window", () => {
     expect(tabButton(B).getAttribute("data-active")).toBe("true");
     expect(frame(B)).not.toBeNull();
 
-    await advance(TAB_DONE_LINGER_MS + 10);
+    await advance(REVIEW_CLOSE_DELAY_MS + 10);
 
     expect(queryByTestId(container, `tab-window-tab-${A}`)).toBeNull();
     expect(frame(A)).toBeNull();
@@ -313,7 +313,7 @@ describe("tab window", () => {
 
     await postFromFrame({ type: "roughdraft:review-delivered", path: A });
     await postFromFrame({ type: "roughdraft:review-delivered", path: B });
-    await advance(TAB_DONE_LINGER_MS + 300);
+    await advance(REVIEW_CLOSE_DELAY_MS + 300);
 
     expect(closeWindow).toHaveBeenCalledTimes(1);
   });
