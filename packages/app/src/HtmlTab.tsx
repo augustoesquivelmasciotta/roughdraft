@@ -64,6 +64,8 @@ export function HtmlTab({
   // Set when Roughdraft's own server could not be told or never answered.
   const [localFailure, setLocalFailure] = useState<string | null>(null);
   const [activity, setActivity] = useState(0);
+  // From the press until Roughdraft has recorded it: no second press.
+  const [sending, setSending] = useState(false);
   const frameRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
@@ -121,7 +123,7 @@ export function HtmlTab({
     return () => window.removeEventListener("message", handleMessage);
   }, [frame.origin, report]);
 
-  const state = page?.state ?? "open";
+  const state = sending ? "saving" : (page?.state ?? "open");
   const saving = state === "saving" && localFailure === null;
   useEffect(() => {
     if (!saving) return;
@@ -143,6 +145,7 @@ export function HtmlTab({
   const finish = async () => {
     setLocalFailure(null);
     setActivity((value) => value + 1);
+    setSending(true);
     try {
       // Recorded first: the result can come back faster than this reply.
       await report("finish");
@@ -151,6 +154,8 @@ export function HtmlTab({
         error instanceof Error ? error.message : "Roughdraft does not answer",
       );
       return;
+    } finally {
+      setSending(false);
     }
     if (frame.origin !== null) {
       postToPage(frameRef.current?.contentWindow, frame.origin, {

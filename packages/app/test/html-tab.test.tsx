@@ -251,6 +251,23 @@ describe("HTML page with a server of its own, in a tab", () => {
     expect(status()).toBe("Saving…");
   });
 
+  it("asks the page to finish only once for a double click", async () => {
+    const posted = await open();
+    await fromPage(ready());
+
+    // Roughdraft has not answered the first press when the second one comes.
+    act(() => button()?.click());
+    act(() => button()?.click());
+    await advance(0);
+
+    expect(events.map((event) => event.type)).toEqual(["finish"]);
+    expect(
+      posted?.mock.calls.filter(
+        ([message]) => message.type === "roughdraft:finish",
+      ),
+    ).toHaveLength(1);
+  });
+
   it("does not ask the page to finish when Roughdraft cannot record it", async () => {
     const posted = await open();
     await fromPage(ready());
