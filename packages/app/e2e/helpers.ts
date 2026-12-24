@@ -192,6 +192,11 @@ export async function routeApiTo(page: Page, port: number) {
     try {
       const response = await route.fetch({
         url: `http://127.0.0.1:${port}${original.pathname}${original.search}`,
+        // The replacement stands in for the page's own server, on its port.
+        headers: {
+          ...route.request().headers(),
+          origin: `http://127.0.0.1:${port}`,
+        },
       });
       await route.fulfill({ response });
     } catch {

@@ -29,6 +29,7 @@ import {
   type RunOrcaCommand,
   runOrcaCommand,
 } from "./orca.js";
+import { refuseForeignPages, runsInSandbox } from "./request-guard.js";
 import { detectNewReviewerComments } from "./review-comments.js";
 import { ReviewEventQueue } from "./review-events.js";
 import { ReviewRoundStore } from "./review-round.js";
@@ -609,6 +610,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   }, REMOTE_SESSION_SWEEP_INTERVAL_MS);
   remoteSessionSweeper.unref?.();
 
+  app.use(
+    "/api",
+    refuseForeignPages({ anyHostName: remoteDocumentToken !== null }),
+  );
   app.use(express.json({ limit: "50mb" }));
 
   function requestedProjectPath(req: Request): string | null {
@@ -1684,6 +1689,13 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     // The path already passed the project boundary check; a project under a
     // dot directory (~/.claude) must still serve its files.
+    // Opened from a link, an HTML or SVG file would run its scripts as
+    // Roughdraft itself: it gets the same sandbox as a static HTML tab. The
+    // header changes nothing for an image or video inside a document.
+    res.set("X-Content-Type-Options", "nosniff");
+    if (runsInSandbox(absolutePath)) {
+      res.set("Content-Security-Policy", STATIC_TAB_PAGE_CSP);
+    }
     res.sendFile(absolutePath, { dotfiles: "allow" });
   });
 

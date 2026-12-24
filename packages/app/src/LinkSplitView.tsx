@@ -14,6 +14,7 @@ import {
   LINK_SPLIT_OPEN_MESSAGE,
   linkSplitStore,
 } from "./link-split";
+import { STATIC_PAGE_SANDBOX } from "./tab-frame";
 
 const WIDTH_STORAGE_KEY = "roughdraft.linkSplit.documentPercent";
 const MIN_PERCENT = 25;
@@ -32,6 +33,21 @@ function readStoredPercent() {
     // Storage can be unavailable; fall back to half and half.
   }
   return 55;
+}
+
+/**
+ * A local file's page must not run as Roughdraft: the server sandboxes it, and
+ * so does the frame. A PDF keeps none, or the browser's viewer stays blank.
+ * Other review documents are Roughdraft's own pages and web pages have their
+ * own origin.
+ */
+export function linkFrameSandbox(url: string): string | undefined {
+  const { origin, pathname, searchParams } = new URL(url);
+  const isLocalFile =
+    origin === window.location.origin &&
+    pathname.startsWith("/api/") &&
+    !searchParams.get("path")?.toLowerCase().endsWith(".pdf");
+  return isLocalFile ? STATIC_PAGE_SANDBOX : undefined;
 }
 
 async function checkFrame(
@@ -272,6 +288,7 @@ export function LinkSplitView({ children }: { children: ReactNode }) {
                   data-testid="link-split-frame"
                   title={target.label || host}
                   src={target.url}
+                  sandbox={linkFrameSandbox(target.url)}
                   referrerPolicy="no-referrer"
                   allow="clipboard-read; clipboard-write; fullscreen"
                   className="absolute inset-0 size-full border-0 bg-white"

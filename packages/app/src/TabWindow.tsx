@@ -5,6 +5,7 @@ import { getPathLeaf, TAB_WINDOW_PATH } from "./app-navigation";
 import { isApplePlatform } from "./comment-shortcuts";
 import { Button } from "./components/ui/button";
 import { cn } from "./lib/utils";
+import { buildHtmlFrame } from "./tab-frame";
 import {
   BlockingMark,
   TabPanel,
@@ -116,26 +117,6 @@ export function buildTabFrameUrl(
   if (since) params.set("since", since);
   params.set("embedded", "1");
   return `/?${params.toString()}`;
-}
-
-// An HTML page's own server is another origin, so its frame may keep that
-// origin (storage, same-origin requests). A page Roughdraft serves would share
-// Roughdraft's origin, so it gets an opaque one. Neither may navigate the window.
-const HTML_SANDBOX =
-  "allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
-
-/** Null until the server has said where an HTML page loads from. */
-export function buildHtmlFrame(
-  path: string,
-  metadata: TabDocumentMetadata | undefined,
-) {
-  if (!metadata) return null;
-  return metadata.backend
-    ? { src: metadata.backend, sandbox: `${HTML_SANDBOX} allow-same-origin` }
-    : {
-        src: `/api/tab-page?${new URLSearchParams({ path })}`,
-        sandbox: HTML_SANDBOX,
-      };
 }
 
 function nextUnfinishedPath(tabs: TabEntry[], fromPath: string | null) {

@@ -173,6 +173,42 @@ test.describe("links open in a split view", () => {
     ).toBeVisible();
   });
 
+  test("a local HTML file runs apart from Roughdraft: no access to its page or its API @smoke", async ({
+    page,
+  }) => {
+    writeProjectFile(
+      projectDir,
+      "report.html",
+      `<p data-testid="shell"></p><p data-testid="api"></p><script>
+        const show = (id, text) => {
+          document.querySelector('[data-testid=' + id + ']').textContent = text;
+        };
+        try { parent.document.title; show('shell', 'reached'); }
+        catch { show('shell', 'blocked'); }
+        fetch('/api/status').then(
+          () => show('api', 'reached'), () => show('api', 'blocked'));
+      </script>`,
+    );
+    const filePath = writeProjectFile(
+      projectDir,
+      "links.md",
+      "# Links\n\nSee [the report](./report.html).\n",
+    );
+    await openMarkdownFile(page, filePath);
+    await docLink(page, "the report").click();
+
+    const frame = page.frameLocator("[data-testid=link-split-frame]");
+    await expect(frame.getByTestId("shell")).toHaveText("blocked");
+    await expect(frame.getByTestId("api")).toHaveText("blocked");
+
+    // The same file in a browser tab of its own.
+    const href = await page
+      .getByTestId("link-split-open-tab")
+      .getAttribute("href");
+    await page.goto(href ?? "");
+    await expect(page.getByTestId("api")).toHaveText("blocked");
+  });
+
   test("clicking another link swaps the page; the header can open it in a tab", async ({
     page,
   }) => {
