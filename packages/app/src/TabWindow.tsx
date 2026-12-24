@@ -29,6 +29,7 @@ import {
 } from "./tab-protocol";
 import {
   fetchTabMetadata,
+  leaveTabWindow,
   pollTabWindow,
   TAB_WINDOW_POLL_INTERVAL_MS,
   type TabDocumentMetadata,
@@ -527,6 +528,11 @@ export function TabWindow() {
 
     let cancelled = false;
     void (async () => {
+      // The server must not hand the next document to a window that is gone.
+      const commands = await leaveTabWindow(initial.windowId).catch(() => []);
+      if (cancelled) return;
+      applyCommands(commands);
+      if (tabsRef.current.length > 0) return;
       window.close();
       // An Orca browser tab ignores window.close(): ask the server to close it.
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -538,7 +544,7 @@ export function TabWindow() {
     return () => {
       cancelled = true;
     };
-  }, [tabs.length]);
+  }, [applyCommands, initial.windowId, tabs.length]);
 
   return (
     <main

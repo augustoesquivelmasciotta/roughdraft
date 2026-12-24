@@ -545,6 +545,16 @@ export class TabWindowRegistry {
     return { commands, queue: this.queueState() };
   }
 
+  /**
+   * An empty window is closing: forget it, so the next open asks for a new
+   * one. False when it was asked to show something it has not polled yet.
+   */
+  leave(windowId: string): boolean {
+    if (this.windows.get(windowId)?.pending.length) return false;
+    this.windows.delete(windowId);
+    return true;
+  }
+
   focus(
     targetPath: string,
     windowId?: string,

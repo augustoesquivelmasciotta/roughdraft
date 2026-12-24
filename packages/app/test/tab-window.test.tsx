@@ -268,6 +268,18 @@ describe("tab window", () => {
     );
   });
 
+  it("stays when a document arrives while it is about to close", async () => {
+    await renderTabWindow(`?window=w1&tab=${encodeURIComponent(A)}`);
+
+    nextCommands = [{ type: "add", tabs: [{ path: B }] }];
+    await click(getByTestId(container, `tab-window-close-${A}`));
+    await advance(200);
+
+    expect(polls.at(-1)).toEqual({ windowId: "w1", tabs: [], closing: true });
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(tabButton(B).getAttribute("data-active")).toBe("true");
+  });
+
   it("says how to close the window when closing it failed", async () => {
     closeTabResult = false;
     await renderTabWindow(`?window=w1&tab=${encodeURIComponent(A)}`);

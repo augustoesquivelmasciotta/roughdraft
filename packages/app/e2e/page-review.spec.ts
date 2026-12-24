@@ -300,6 +300,29 @@ test.describe("HTML page reviews in the built app", () => {
     });
   });
 
+  test("asks for a new window when the page is opened again right after its window closed", async ({
+    page,
+  }) => {
+    const opened = await openPage();
+    const { url } = JSON.parse(opened.stdout()) as { url: string };
+    // A window that a script opened can close itself, like an app window.
+    await page.goto(origin);
+    const popup = page.waitForEvent("popup");
+    await page.evaluate((target) => void window.open(target), url);
+    const only = await popup;
+    await expect(byId(only, "finish")).toBeVisible();
+    const closed = only.waitForEvent("close");
+    await only.getByTestId(`tab-window-close-${htmlPath}`).click();
+    await closed;
+
+    const again = await openPage("--now");
+    expect(JSON.parse(again.stdout())).toMatchObject({
+      url: expect.stringContaining("/tabs?"),
+      round: 1,
+      state: "open",
+    });
+  });
+
   test("shows a finished page without a button, and asks again only in a new round", async ({
     page,
   }) => {

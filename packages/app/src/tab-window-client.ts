@@ -72,6 +72,25 @@ export async function pollTabWindow(
   };
 }
 
+/**
+ * Says that the window has no tabs left and closes. Answers with what it was
+ * asked to show in the meantime, if anything: then it has to stay.
+ */
+export async function leaveTabWindow(
+  windowId: string,
+): Promise<TabWindowCommand[]> {
+  const res = await fetch("/api/tab-windows/poll", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ windowId, tabs: [], closing: true }),
+  });
+  if (!res.ok) return [];
+  const payload = (await res.json()) as { commands?: unknown };
+  return Array.isArray(payload.commands)
+    ? (payload.commands as TabWindowCommand[]).filter(isTabWindowCommand)
+    : [];
+}
+
 /** What the document list shows about a tab beyond what the window knows. */
 export interface TabDocumentMetadata {
   path: string;

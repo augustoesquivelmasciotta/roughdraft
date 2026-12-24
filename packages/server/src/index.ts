@@ -1850,6 +1850,11 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
             : [];
         })
       : [];
+    const { closing } = req.body as { closing?: unknown };
+    if (closing === true && tabs.length === 0 && tabWindows.leave(windowId)) {
+      res.json({ commands: [], queue: tabWindows.queueState() });
+      return;
+    }
     const pages = tabs.flatMap((tab) => {
       const round =
         tabDocumentKind(tab.path) === "html" ? pageRounds.get(tab.path) : null;
