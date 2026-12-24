@@ -1976,7 +1976,9 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
           "ledger.json",
         ),
         (documentPath) => tabPages.backendFor(documentPath),
-        (documentPath) => pageRounds.get(documentPath)?.round ?? null,
+        // A tab from before rounds were kept has a server and no record yet.
+        (documentPath) =>
+          (pageRounds.get(documentPath) ?? pageRounds.open(documentPath)).round,
       ),
     });
   });

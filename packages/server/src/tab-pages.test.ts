@@ -57,6 +57,17 @@ describe("HTML pages as tabs", () => {
     }
   });
 
+  it("gives a round to a page whose tab was opened before rounds were kept", async () => {
+    const backend = "http://127.0.0.1:21112/?t=secret";
+    fs.mkdirSync(path.join(dir, "state"));
+    fs.writeFileSync(
+      path.join(dir, "state", "tab-pages.json"),
+      JSON.stringify({ [page]: backend }),
+    );
+    // The window reports the tab by itself: nobody runs `open` again.
+    expect(await describeTab(makeApp())).toMatchObject({ backend, round: 1 });
+  });
+
   it("remembers a page's backend, across a restart and a later add without one", async () => {
     const backend = "http://127.0.0.1:21112/?t=secret";
     const app = makeApp();
