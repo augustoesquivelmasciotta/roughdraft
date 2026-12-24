@@ -23,3 +23,11 @@ The "single markdown file" unit of work is preserved when the file lives on a di
 The "local-file boundary" wording above should be read as the **resolved file boundary** — Roughdraft still resolves and operates on a single markdown file. Whether the bytes originate from local disk or from a CLI-owned session does not change the unit of work.
 
 This clarification does not extend Roughdraft into a vault manager, note database, or multi-document workspace.
+
+## Clarification (2026-12-24): HTML Pages Are Reviewed Here, Not Edited
+
+Roughdraft is the one place where a review opens, and some reviews are HTML pages with a local server of their own. Such a page is a review unit next to a Markdown file: a tab in the same window, the same finish button, the same `open`, `watch` and `unanswered`.
+
+The boundary is who owns what. The page's server owns the page, the answer and applying it. Roughdraft owns the tab, the button, and a record of the round: its number, its state, one line and the path of the answer file. It does not read the answer, does not apply it, does not proxy the page and never runs it on its own origin. A Markdown file stays the only thing Roughdraft edits, and comments and suggestions stay Markdown only.
+
+`saved` therefore means what the page's server says it means: stored, and applied as far as that server applies things by itself.

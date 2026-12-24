@@ -48,7 +48,42 @@ There is one Roughdraft server, and every command reuses it, whatever directory 
 
 When several servers do exist (one started by an older version, say), `watch`, `open`, `changes`, `mode` and `tabs add` use the one that has the document open in a tab, and the managed one when none does. `--state-file` and `--state-dir` (or `ROUGHDRAFT_STATE_FILE` and `ROUGHDRAFT_STATE_DIR`) are an explicit choice of server and skip that lookup. `reply` and `unanswered` read and write the Markdown file directly and use no server.
 
-`roughdraft tabs add page.html` shows an HTML review page as a tab beside the Markdown documents. It has no comment layer: comments, suggestions and `unanswered` are Markdown only. A page whose buttons call its own `/api/...` needs that server running; pass the URL it printed with `--backend <url>` and the tab loads straight from it, so the page behaves as when opened directly (drafts it keeps in the browser are kept per window, apart from those of a directly opened tab). Without `--backend`, Roughdraft serves the file in a sandbox with no network access; files next to it (images, scripts) are not served.
+`roughdraft tabs add page.html` shows an HTML review page as a tab beside the Markdown documents. It has no comment layer: comments and suggestions are Markdown only. A page whose buttons call its own `/api/...` needs that server running; pass the URL it printed with `--backend <url>` and the tab loads straight from it, so the page behaves as when opened directly (drafts it keeps in the browser are kept per window, apart from those of a directly opened tab). Without `--backend`, Roughdraft serves the file in a sandbox with no network access; files next to it (images, scripts) are not served.
+
+### Reviewing an HTML page
+
+A page with its own local server is reviewed like a Markdown document: one window, the same "I'm done" button, the same commands.
+
+```bash
+roughdraft open page.html --backend "http://127.0.0.1:4100/?token=..."   # opens a round and waits
+roughdraft watch page.html --json --replay                                # {path, round, state, line, answerFile, at}
+roughdraft result page.html --state saved --line "3 choices stored."      # called by the page's server
+```
+
+The page's server stores the answer and applies what it can; Roughdraft shows the button and the outcome and keeps a record of the round. It never runs the page on its own origin and never applies anything.
+
+| State | Meaning | The tab |
+| --- | --- | --- |
+| `open` | The reviewer has not finished | Button, and the page's hint |
+| `saving` | "I'm done" was pressed | "Saving…" |
+| `saved` | The answer is stored, and what the page's server applies by itself worked. An answer that a session applies later is **not** applied yet | "Saved.", closes after 3 s unless `--keep-open` |
+| `partly-saved` | The answer is stored, some item failed | "Partly saved: ...", stays open |
+| `not-saved` | Nothing was stored, or the page gave no sign for 30 s | "Not saved: ... Try again", stays open |
+| `dismissed` | The reviewer closed the tab without finishing. Says nothing about marks the page's server keeps | Gone |
+
+Opening the page again goes on with the same round, from the new URL. A finished round is only shown, with no button; `--new-round` asks again. `roughdraft unanswered` lists pages whose round is `open` or `not-saved`.
+
+A page takes part by exchanging messages with its parent window (`window.postMessage`):
+
+| From | Message | When |
+| --- | --- | --- |
+| page | `{type: "roughdraft:page-ready", version: 1, canFinish, hint?}` | On load, and whenever `canFinish` or `hint` changes |
+| Roughdraft | `{type: "roughdraft:host-ready", version: 1}` | In answer. The page hides its own button |
+| Roughdraft | `{type: "roughdraft:finish"}` | The button was pressed: send the answer to the page's server |
+| page | `{type: "roughdraft:working"}` | When that request starts, every 10 s while it is pending, and once it succeeded |
+| page | `{type: "roughdraft:finish-failed", reason}` | The answer could not be stored |
+
+There is no message for success: only `roughdraft result`, run by the page's server, records `saved`. A page that gets no `host-ready` within 1.5 s is not in Roughdraft and keeps its own button. Roughdraft listens only to the page's own frame, on the origin given with `--backend`.
 
 Open a specific markdown file:
 
@@ -199,8 +234,9 @@ start              Start or reuse the background server
 status [<path>]    Show server status, or a document's open threads
 stop               Stop the managed background server
 watch <path>       Wait for a Done Reviewing event
+result <page>      Record what became of an HTML page's answer
 reply <path>       Reply to a comment in a document
-unanswered [path]  List reviewer comments no agent has answered
+unanswered [path]  List reviewer comments no agent has answered, and unfinished pages
 mcp                Start the experimental stdio MCP server
 doctor [path]      Diagnose setup or validate Markdown
 help agent         Print the agent setup prompt
@@ -233,6 +269,9 @@ roughdraft status ./draft.md
 roughdraft status ./draft.md --json
 roughdraft stop --all
 roughdraft watch ./draft.md --json
+roughdraft open ./page.html --backend <url> --new-round
+roughdraft watch ./page.html --json --replay --timeout 600
+roughdraft result ./page.html --state partly-saved --line "2 of 3 applied"
 roughdraft unanswered ./revisiones
 roughdraft unanswered ./revisiones ./notes.md --older-than 60 --json
 roughdraft doctor --json
@@ -270,6 +309,10 @@ ROUGHDRAFT_WATCH_RECONNECT_SECONDS
   Seconds a watch waits for a server that went away or restarted. Unset
   (the default), a watch whose server goes away ends at once with an error.
 
+ROUGHDRAFT_PAGE_ANSWER_TIMEOUT_MS
+  How long, in milliseconds, a finished HTML page may give no sign before the
+  tab says it was not saved (default 30000).
+
 ROUGHDRAFT_WATCH_MONITOR_MS
   How often, in milliseconds, a watch checks that server.json still names its
   server (default 1000).
@@ -284,6 +327,8 @@ roughdraft unanswered [<path-or-dir>...] [--json] [--older-than <minutes>] [--re
 Lists the comments a reviewer wrote that no agent has answered, so an agent that missed a round can find them. It reads the `.md` files straight from disk: no server is started or needed, and nothing is watched. A directory is scanned recursively for `*.md` (hidden directories and `node_modules` are skipped); with no argument it scans the current directory.
 
 The reviewer is `by: user` by default, and so is a comment with no `by`; every other author is an agent, whatever its label (`AI`, `agent`, `claude`, `Study Hub`...). `--reviewer <name>` (repeatable, names match ignoring case) replaces that default list. A thread that is not resolved is listed once, through its newest reviewer comment or reply, and only when no agent comment or reply comes after it. A reply to a later reply counts: with `c1` (reviewer), `c2` (agent, `re: c1`) and `c3` (reviewer, `re: c2`), only `c3` is listed. "After" is judged by the `at:` times, and by the order in the file when a time is missing. Agent entries are never listed. Suggestions are not comments and are not listed.
+
+An HTML page opened with `--backend` is listed while its round is `open` or `not-saved`: `kind` is `page`, `id` is `round:<n>`, `anchor` its title and `text` its state. The records come from the server's state directory (`--state-dir`, default `~/.roughdraft/state`).
 
 Each line gives the document, the comment id, its age and the text it is anchored to. With `--json` the output is an array of `{ path, id, kind, author, at, ageMinutes, anchor, text }` (`ageMinutes` is `null` when the comment has no `at:`). `--older-than <minutes>` keeps only comments at least that old, and `--reviewer <name>` is described above. The exit code is always `0`, also when nothing is unanswered or a path is missing (a missing path is reported on stderr).
 

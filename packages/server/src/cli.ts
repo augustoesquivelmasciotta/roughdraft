@@ -1511,6 +1511,12 @@ function printCommandHelp(
     log(
       "  --backend <url>      For add with .html: the URL the page's server printed",
     );
+    log(
+      "  --new-round          For add with .html: ask again after a finished round",
+    );
+    log(
+      "  --no-focus           For add: do not bring a tab or its window forward",
+    );
     log("  --label <text>       Session label for add");
     log(
       "  --since <x>          Baseline for add: last-review, a file, or a git ref",

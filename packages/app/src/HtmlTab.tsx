@@ -175,7 +175,7 @@ export function HtmlTab({
       {showBar ? (
         <div
           data-testid={`html-tab-bar-${path}`}
-          className="flex min-h-15 shrink-0 items-center justify-end gap-3 border-b border-stone-200 bg-stone-50 px-3 py-3 text-sm dark:border-slate-800 dark:bg-slate-900"
+          className="flex min-h-[61px] shrink-0 items-center justify-end gap-3 border-b border-stone-200 bg-stone-50 px-3 py-3 text-sm dark:border-slate-800 dark:bg-slate-900"
         >
           <div className="flex min-w-0 flex-1 flex-col items-end text-right">
             <p
