@@ -24,6 +24,11 @@ const FOREIGN_PAGES: Record<string, Record<string, string>> = {
     Origin: "http://evil.example:7373",
     "Sec-Fetch-Site": "same-origin",
   },
+  "such a name that starts like a loopback address": {
+    Host: "127.0.0.1.evil.example:7373",
+    Origin: "http://127.0.0.1.evil.example:7373",
+    "Sec-Fetch-Site": "same-origin",
+  },
 };
 
 describe("requests from pages of another origin", () => {

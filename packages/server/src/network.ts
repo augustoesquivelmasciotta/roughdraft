@@ -1,3 +1,5 @@
+import { isIPv4 } from "node:net";
+
 export { ROUGHDRAFT_DEFAULT_PORT } from "../defaults.mjs";
 export const ROUGHDRAFT_BIND_HOST = "127.0.0.1";
 export const ROUGHDRAFT_LOOPBACK_HOSTS = ["127.0.0.1", "::1"] as const;
@@ -33,8 +35,9 @@ export function resolveBindHosts(
 
 export function isLoopbackHost(host: string): boolean {
   if (LOOPBACK_HOST_NAMES.has(host)) return true;
-  // Any address in 127.0.0.0/8 is loopback (RFC 5735).
-  if (host.startsWith("127.")) return true;
+  // Any address in 127.0.0.0/8 is loopback (RFC 5735). Only an address: a
+  // domain such as 127.example.com points wherever its owner wants.
+  if (host.startsWith("127.") && isIPv4(host)) return true;
   return false;
 }
 

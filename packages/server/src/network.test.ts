@@ -57,6 +57,11 @@ describe("isLoopbackHost", () => {
     expect(isLoopbackHost("127.255.255.254")).toBe(true);
   });
 
+  it("rejects a domain name that only starts like a loopback address", () => {
+    expect(isLoopbackHost("127.evil.example")).toBe(false);
+    expect(isLoopbackHost("127.0.0.1.evil.example")).toBe(false);
+  });
+
   it("rejects 0.0.0.0 and routable IPs", () => {
     expect(isLoopbackHost("0.0.0.0")).toBe(false);
     expect(isLoopbackHost("100.73.51.106")).toBe(false);
