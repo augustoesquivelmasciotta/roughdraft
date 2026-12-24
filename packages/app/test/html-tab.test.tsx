@@ -354,6 +354,19 @@ describe("HTML page with a server of its own, in a tab", () => {
     expect(frame()).not.toBe(old);
   });
 
+  it("brings back a page that closed itself while it was opened again without focus", async () => {
+    setRecord("saved");
+    await open(PAGE, NOTES);
+    await advance(REVIEW_CLOSE_DELAY_MS + 100);
+    expect(tab()).toBeNull();
+
+    setRecord("open", { round: 2 });
+    commands = [{ type: "refresh", path: PAGE }];
+    await nextPoll();
+    expect(tab()).not.toBeNull();
+    expect(tab()?.getAttribute("data-active")).toBe("false");
+  });
+
   it("says when the page's server cannot show it, and tries again", async () => {
     problem = "The page's server does not answer.";
     await open();

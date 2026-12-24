@@ -15,7 +15,7 @@ export type TabWindowCommand =
       tabs: { path: string; label?: string | null; since?: string | null }[];
     }
   | { type: "focus"; path: string }
-  /** Ask again where an HTML page loads from, without bringing it forward. */
+  /** The same document was opened again, without bringing it forward. */
   | { type: "refresh"; path: string }
   | { type: "close"; path: string };
 

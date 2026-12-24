@@ -396,7 +396,7 @@ export function TabWindow() {
           setTabs(tabsRef.current);
           const first = entries[0];
           if (first && !activePathRef.current) activate(first.path);
-        } else if (command.type === "focus") {
+        } else if (command.type === "focus" || command.type === "refresh") {
           const { path } = command;
           if (!tabsRef.current.some((tab) => tab.path === path)) {
             // It closed itself while the command was on its way.
@@ -414,10 +414,10 @@ export function TabWindow() {
               ),
             );
           }
-          activate(path);
+          if (command.type === "focus" || !activePathRef.current) {
+            activate(path);
+          }
           if (isHtmlDocument(path)) setRevision((value) => value + 1);
-        } else if (command.type === "refresh") {
-          setRevision((value) => value + 1);
         } else if (command.type === "close") {
           if (tabsRef.current.some((tab) => tab.path === command.path)) {
             removeTab(command.path);

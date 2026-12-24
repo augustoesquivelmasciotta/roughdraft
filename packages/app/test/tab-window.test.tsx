@@ -306,6 +306,25 @@ describe("tab window", () => {
     expect(closeWindow).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "focus",
+    "refresh",
+  ] as const)("keeps a delivered tab that is opened again before it closes (%s)", async (type) => {
+    await renderTabWindow(
+      `?window=w1&tab=${encodeURIComponent(A)}&tab=${encodeURIComponent(B)}`,
+    );
+    await postFromFrame({ type: "roughdraft:review-delivered", path: A });
+
+    nextCommands = [{ type, path: A }];
+    await advance(1500);
+    await advance(REVIEW_CLOSE_DELAY_MS * 2);
+
+    expect(tabButton(A).getAttribute("data-active")).toBe(
+      String(type === "focus"),
+    );
+    expect(queryByTestId(container, `tab-window-done-${A}`)).toBeNull();
+  });
+
   it("closes the window after the last unfinished tab is delivered", async () => {
     await renderTabWindow(
       `?window=w1&tab=${encodeURIComponent(A)}&tab=${encodeURIComponent(B)}`,
