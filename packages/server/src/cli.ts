@@ -23,6 +23,12 @@ import {
   resolveOrcaTarget,
   runOrcaCommand,
 } from "./orca.js";
+import {
+  isPageResultState,
+  type PageRoundEnd,
+  type PageRoundState,
+  type PageRoundView,
+} from "./page-rounds.js";
 import { findAvailablePort } from "./ports.js";
 import { replyToComment } from "./review-comments.js";
 import {
@@ -68,6 +74,7 @@ const KNOWN_COMMANDS = [
   "status",
   "stop",
   "watch",
+  "result",
   "reply",
   "unanswered",
   "tabs",
@@ -156,7 +163,7 @@ export interface CliDependencies {
   }) => Promise<SpawnedServer> | SpawnedServer;
   isProcessRunning: (pid: number) => boolean;
   stopProcess: (pid: number) => Promise<void>;
-  openUrl: (url: string) => OpenMode;
+  openUrl: (url: string, options?: { background?: boolean }) => OpenMode;
   /** Runs the Orca CLI; used to open documents as Orca tabs inside Orca. */
   runOrcaCommand: RunOrcaCommand;
   resolveUpdateStatus: () => Promise<UpdateStatus>;
@@ -221,6 +228,10 @@ interface ParsedCommandOptions {
   loop: boolean;
   /** Skip the batch queue: add the tab to the window at once. */
   now: boolean;
+  /** Start another round of a page (`open`, `tabs add`). */
+  newRound: boolean;
+  /** Add the tab without bringing it, or its window, forward. */
+  noFocus: boolean;
   noOpen: boolean;
   noWatch: boolean;
   printUrl: boolean;
@@ -365,6 +376,8 @@ function parseCommandOptions(
     help: false,
     json: false,
     loop: false,
+    newRound: false,
+    noFocus: false,
     now: false,
     noOpen: false,
     noWatch: false,
@@ -401,6 +414,18 @@ function parseCommandOptions(
     if (arg === "--no-open") {
       if (!options.allowOpen) throw new Error(`Unknown flag: ${arg}`);
       parsed.noOpen = true;
+      continue;
+    }
+
+    if (arg === "--no-focus") {
+      if (!options.allowOpen) throw new Error(`Unknown flag: ${arg}`);
+      parsed.noFocus = true;
+      continue;
+    }
+
+    if (arg === "--new-round") {
+      if (!options.allowBackend) throw new Error(`Unknown flag: ${arg}`);
+      parsed.newRound = true;
       continue;
     }
 
@@ -882,8 +907,8 @@ export function createDefaultOpenUrl({
   platform?: NodeJS.Platform;
   spawnSyncCommand?: SpawnSyncCommand;
   openDetachedCommand?: OpenDetachedCommand;
-} = {}): (url: string) => OpenMode {
-  return (url: string) => {
+} = {}): (url: string, options?: { background?: boolean }) => OpenMode {
+  return (url: string, { background = false } = {}) => {
     if (env.ROUGHDRAFT_NO_OPEN === "1") {
       return "disabled";
     }
@@ -895,7 +920,7 @@ export function createDefaultOpenUrl({
     ) {
       if (hasChromeAppMode(platform, spawnSyncCommand)) {
         openDetachedCommand("open", [
-          "-na",
+          background ? "-gna" : "-na",
           "Google Chrome",
           "--args",
           `--app=${url}`,
@@ -905,7 +930,7 @@ export function createDefaultOpenUrl({
     }
 
     if (platform === "darwin") {
-      openDetachedCommand("open", [url]);
+      openDetachedCommand("open", background ? ["-g", url] : [url]);
       return "browser";
     }
 
@@ -923,8 +948,11 @@ export function createDefaultOpenUrl({
   };
 }
 
-function defaultOpenUrl(url: string): OpenMode {
-  return createDefaultOpenUrl()(url);
+function defaultOpenUrl(
+  url: string,
+  options?: { background?: boolean },
+): OpenMode {
+  return createDefaultOpenUrl()(url, options);
 }
 
 function defaultIsProcessRunning(pid: number): boolean {
@@ -1056,10 +1084,12 @@ function printHelp(log: (message: string) => void) {
   log("  start              Start or reuse the background server");
   log("  status [<path>]    Show server status, or a document's open threads");
   log("  stop               Stop the managed background server");
+  log("  open <page.html> --backend <url>  Review an HTML page as a tab");
   log("  watch <path>...    Wait for a Done Reviewing event (or new comments)");
   log(
     "  tabs               List the window's tabs and queue; add, focus, close, release",
   );
+  log("  result <page.html> Record what a page's server did with the answer");
   log("  changes <path>     List what changed in a document since a baseline");
   log("  mode <path> [<m>]  Show or set a document's editing mode");
   log("  reply <path>       Reply to a comment in a document");
@@ -1108,10 +1138,25 @@ function printCommandHelp(
     log(
       "  roughdraft open <path> [<path>...] [--now] [--label <text>] [--since <x>] [--no-open] [--no-watch] [--loop] [--comments] [--print-url] [--port <port>]",
     );
+    log(
+      "  roughdraft open <page.html> --backend <url> [--new-round] [--no-focus] [--no-watch]",
+    );
     log("");
     log(
       "Opens Markdown files and waits for Done Reviewing. Starts Roughdraft if needed.",
     );
+    log("");
+    log(
+      "An HTML page is reviewed the same way when it has its own local server:",
+    );
+    log(
+      "pass the URL that server printed with --backend. Opening it again goes",
+    );
+    log(
+      "on with the same round, from the new URL; a round that is finished is",
+    );
+    log("only shown, with no finish button, until --new-round starts another.");
+    log("The command prints what `roughdraft watch <page.html>` prints.");
     log("");
     log(
       "Every file is a tab of one Roughdraft window. A file opened while a batch",
@@ -1148,6 +1193,13 @@ function printCommandHelp(
     log("Flags:");
     log(
       "  --now                Add the tab to the window at once, skipping the queue",
+    );
+    log(
+      "  --backend <url>      For one .html page: the URL its own server printed",
+    );
+    log("  --new-round          Ask again on a page whose round is finished");
+    log(
+      "  --no-focus           Do not bring the tab or its window to the front",
     );
     log(
       "  --no-open            Start/reuse the server without opening a browser",
@@ -1227,6 +1279,52 @@ function printCommandHelp(
     );
     log("                        a Tailscale interface to expose remotely.");
     log("                        Requires ROUGHDRAFT_TOKEN.");
+    return;
+  }
+
+  if (command === "result") {
+    log("Usage:");
+    log(
+      "  roughdraft result <page.html> --state saved|partly-saved|not-saved [--line <text>] [--answer-file <path>] [--keep-open] [--json]",
+    );
+    log("");
+    log(
+      "Called by the server of an HTML page after it handled the answer. The",
+    );
+    log(
+      "tab shows the outcome, and `roughdraft watch <page.html>` returns it.",
+    );
+    log("");
+    log(
+      "  saved         The answer is stored and everything the page's server",
+    );
+    log(
+      "                applies by itself worked. An answer that a session applies",
+    );
+    log("                later is saved too: saved does not mean applied.");
+    log("  partly-saved  The answer is stored, some item failed");
+    log("  not-saved     Nothing was stored; the reviewer can try again");
+    log("");
+    log("Flags:");
+    log(
+      "  --line <text>         One line shown after the state: the result, or",
+    );
+    log("                        the reason it was not saved");
+    log("  --answer-file <path>  Where the answer is stored");
+    log(
+      "  --keep-open           Do not close the tab after saved (it closes by",
+    );
+    log(
+      "                        itself after 3 s; the other states never close)",
+    );
+    log("  --json                Print {recorded, path, round, state}");
+    log("  --state-file <path>   Server state file");
+    log("  --state-dir <dir>     Directory containing server.json");
+    log("");
+    log(
+      "Exit 0 when Roughdraft recorded it, 1 when it did not (not running, or",
+    );
+    log("no round of the page is open): the page then shows its own line.");
     return;
   }
 
@@ -1333,6 +1431,22 @@ function printCommandHelp(
     );
     log("Exit codes are the same as without --comments.");
     log("");
+    log("For an HTML page opened with --backend it returns when the round is");
+    log(
+      "saved, partly-saved or dismissed (the reviewer closed the tab without",
+    );
+    log("finishing) and prints one JSON object: {path, round, state, line,");
+    log(
+      "answerFile, at}, `at` being the time of that change. It returns changes",
+    );
+    log("made after it started; --replay answers at once when the round is");
+    log("already saved or partly-saved. saved means the answer is stored and");
+    log("what the page's server applies by itself worked: an answer that a");
+    log(
+      "session applies later is not applied yet. dismissed says nothing about",
+    );
+    log("marks the page keeps on its own server.");
+    log("");
     log("Flags:");
     log("  --comments                Also return on each new comment or reply");
     log("  --json                    Print machine-readable output");
@@ -1354,7 +1468,7 @@ function printCommandHelp(
     log("Usage:");
     log("  roughdraft tabs [--json]");
     log(
-      "  roughdraft tabs add <path> [--label <text>] [--since <x>] [--backend <url>] [--window <id>] [--json]",
+      "  roughdraft tabs add <path> [--label <text>] [--since <x>] [--backend <url> [--new-round]] [--no-focus] [--window <id>] [--json]",
     );
     log("  roughdraft tabs focus <path> [--window <id>] [--json]");
     log("  roughdraft tabs close <path> [--window <id>] [--json]");
@@ -1380,18 +1494,15 @@ function printCommandHelp(
     log(
       "A tab is a .md file or an .html page. An HTML tab has no comment layer:",
     );
-    log(
-      "comments, suggestions and `unanswered` are for markdown only. A page whose",
-    );
+    log("comments and suggestions are for markdown only. A page whose");
     log(
       "buttons call /api/... needs its own server running: pass its URL with",
     );
     log(
       "--backend and the tab loads from it, so the page works as when opened",
     );
-    log(
-      "directly. Without it Roughdraft shows the file in a sandbox with no network.",
-    );
+    log("directly, and is reviewed in rounds (see `roughdraft open --help`).");
+    log("Without it Roughdraft shows the file in a sandbox with no network.");
     log("");
     log("Flags:");
     log(
@@ -1508,6 +1619,10 @@ function printCommandHelp(
       "read straight from disk: no server is started or needed. A directory is",
     );
     log("scanned recursively for .md files (default: the current directory).");
+    log(
+      "An HTML page opened with --backend is listed while its round is open or",
+    );
+    log("not saved (kind page, id round:<n>).");
     log("Always exits 0.");
     log("");
     log("Flags:");
@@ -1526,7 +1641,7 @@ function printCommandHelp(
       "  --json               Print an array of {path, id, kind, author, at, ageMinutes, anchor, text};",
     );
     log(
-      '                       kind is "comment", "reply", "suggestion" or "tick"',
+      '                       kind is "comment", "reply", "suggestion", "tick" or "page"',
     );
     return;
   }
@@ -1964,6 +2079,7 @@ class OrcaTabRequiredError extends Error {}
 async function openInOrcaTab(
   deps: CliDependencies,
   url: string,
+  focus = true,
 ): Promise<OpenMode | null> {
   const target = resolveOrcaTarget(deps.env);
   if (!target) return null;
@@ -1972,6 +2088,7 @@ async function openInOrcaTab(
     target,
     url,
     run: deps.runOrcaCommand,
+    focus,
   });
   if (result.opened) {
     return result.reused ? "existing-orca-tab" : "orca-tab";
@@ -2059,7 +2176,7 @@ async function sendOpenRequestToExistingWindow(
   }
 }
 
-/** `tabs` also takes an HTML page; every other command reads markdown only. */
+/** `tab` also takes an HTML page; the other commands read markdown only. */
 function resolveTargetPath(
   inputPath: string,
   { tab = false }: { tab?: boolean } = {},
@@ -2070,7 +2187,9 @@ function resolveTargetPath(
   const refusal = tab
     ? `Roughdraft tabs take .md or .html files: ${resolvedPath}`
     : `Roughdraft can only open .md files: ${resolvedPath}${
-        kind === "html" ? " (show an HTML page with `roughdraft tabs add`)" : ""
+        kind === "html"
+          ? " (an HTML page needs `--backend <url>` with the URL its own server printed, or `roughdraft tabs add` to only show it)"
+          : ""
       }`;
 
   try {
@@ -3073,7 +3192,8 @@ async function runWatch(
   options: ParsedWatchOptions,
   json: boolean,
 ): Promise<number> {
-  const target = resolveTargetPath(targetPath);
+  const target = resolveTargetPath(targetPath, { tab: true });
+  const isPage = tabDocumentKind(target.openPath) === "html";
   let serverUrl = options.serverUrl;
   if (!serverUrl) {
     const result = await resolveServerForDocument(deps, {
@@ -3106,6 +3226,7 @@ async function runWatch(
       afterSequence: options.afterSequence,
       failureWindowMs: reconnectSeconds * 1000,
       signal: guard.signal,
+      durableSequence: isPage,
       failOnRestart: reconnectSeconds === 0,
       onConnectionLost: () => {
         if (reconnectSeconds === 0) return;
@@ -3155,6 +3276,8 @@ async function runWatch(
     guard.stop();
   }
 
+  if (isPage) return reportPageWatch(deps, target.openPath, payload, json);
+
   // A batch window can deliver several events in one round; the newest one
   // reflects the document's latest state, so it decides the done-signal.
   const latestEvent = (payload.events ?? []).at(-1) as
@@ -3190,6 +3313,31 @@ async function runWatch(
     deps.log(describeDoneSignal(doneReason, latestEvent?.summary?.unresolved));
   }
   return 0;
+}
+
+/** How a page's round ended, as `watch` prints it: always one JSON object. */
+function formatPageEnd(event: unknown): string {
+  const { path, round, state, line, answerFile, at } = event as PageRoundEnd;
+  return JSON.stringify({ path, round, state, line, answerFile, at });
+}
+
+function reportPageWatch(
+  deps: CliDependencies,
+  openPath: string,
+  payload: Awaited<ReturnType<typeof waitForReviewEvents>>,
+  json: boolean,
+): number {
+  const event = payload.events?.at(-1);
+  if (event && !payload.timedOut) {
+    deps.log(formatPageEnd(event));
+    return 0;
+  }
+  deps.log(
+    json
+      ? JSON.stringify({ path: openPath, timedOut: true })
+      : `No result received for ${openPath}.`,
+  );
+  return 1;
 }
 
 // `watch --comments`: one JSON line per new comment, or the review.completed
@@ -3282,6 +3430,15 @@ interface TabOpenResultPayload {
   windowId?: string;
   /** Set for HTML pages: whether the tab loads from the page's own server. */
   hasBackend?: boolean;
+  /** Set for HTML pages with their own server: the round they are on. */
+  round?: number;
+  state?: PageRoundState;
+  line?: string | null;
+  /** The round had finished: the page is only shown. */
+  viewOnly?: boolean;
+  sequence?: number;
+  /** Why the tab cannot show the page; null when it can. */
+  problem?: string | null;
 }
 
 interface TabOpenResponsePayload {
@@ -3339,8 +3496,14 @@ function formatClockTime(iso: string | undefined): string {
 async function openTabWindowUrl(
   deps: CliDependencies,
   windowUrl: string,
+  focus = true,
 ): Promise<OpenMode> {
-  return (await openInOrcaTab(deps, windowUrl)) ?? deps.openUrl(windowUrl);
+  return (
+    (await openInOrcaTab(deps, windowUrl, focus)) ??
+    (focus
+      ? deps.openUrl(windowUrl)
+      : deps.openUrl(windowUrl, { background: true }))
+  );
 }
 
 /**
@@ -3390,7 +3553,15 @@ async function openSingleDocument(
   );
 }
 
+function describePageRound(entry: TabOpenResultPayload): string {
+  return entry.viewOnly
+    ? `Round ${entry.round} is already finished (${entry.state}): shown without a finish button. Pass --new-round to ask again.`
+    : `Round ${entry.round} is open.`;
+}
+
 interface MultiWatchOptions {
+  /** Pages just opened: only what ends after this sequence, by path. */
+  pageSequences?: Map<string, number>;
   batchWindowSeconds: number;
   replay: boolean;
   timeoutSeconds?: number;
@@ -3410,7 +3581,7 @@ async function runWatchMany(
   json: boolean,
 ): Promise<number> {
   const targets = targetPaths.map((targetPath) =>
-    resolveTargetPath(targetPath),
+    resolveTargetPath(targetPath, { tab: true }),
   );
   if (!targets[0]) return USAGE_ERROR;
   const reconnectSeconds = readReconnectWindowSeconds(deps.env);
@@ -3434,6 +3605,8 @@ async function runWatchMany(
     targets.map(async (target) => {
       const serverUrl = serverUrls.get(target.openPath) as string;
       const guard = startWatchGuard(deps, serverUrl, reconnectSeconds);
+      const isPage = tabDocumentKind(target.openPath) === "html";
+      const pageSequence = options.pageSequences?.get(target.openPath);
       let payload: Awaited<ReturnType<typeof waitForReviewEvents>>;
       try {
         payload = await waitForReviewEvents({
@@ -3447,7 +3620,9 @@ async function runWatchMany(
             batchWindowSeconds: options.batchWindowSeconds,
           },
           timeoutSeconds: options.timeoutSeconds,
-          fromNow: !options.replay,
+          fromNow: !options.replay && pageSequence === undefined,
+          afterSequence: pageSequence,
+          durableSequence: isPage,
           failureWindowMs: reconnectSeconds * 1000,
         });
       } catch (error) {
@@ -3503,7 +3678,9 @@ async function runWatchMany(
       }
 
       pending.delete(target.openPath);
-      if (json) {
+      if (isPage) {
+        deps.log(formatPageEnd(payload.events?.at(-1)));
+      } else if (json) {
         deps.log(
           JSON.stringify({
             path: target.openPath,
@@ -3528,6 +3705,165 @@ async function runWatchMany(
     deps.log(`All ${targets.length} reviews completed.`);
   }
   return allDone ? 0 : 1;
+}
+
+/** The round of a page with its own server, for `--json`. */
+function pageRoundJson(entry: TabOpenResultPayload | undefined) {
+  return entry?.round === undefined
+    ? {}
+    : {
+        round: entry.round,
+        state: entry.state,
+        viewOnly: entry.viewOnly === true,
+        problem: entry.problem ?? null,
+      };
+}
+
+const RESULT_USAGE =
+  "Usage: roughdraft result <page.html> --state saved|partly-saved|not-saved [--line <text>] [--answer-file <path>] [--keep-open] [--json]";
+
+/**
+ * `roughdraft result`: the page's own server says what became of the answer.
+ * It fails, and never starts a server, when nobody is there to record it.
+ */
+async function runResult(
+  deps: CliDependencies,
+  args: string[],
+  globalJson: boolean,
+): Promise<number> {
+  let json = globalJson;
+  let state: string | undefined;
+  let line: string | undefined;
+  let answerFile: string | undefined;
+  let keepOpen = false;
+  const env = { ...deps.env };
+  const positionals: string[] = [];
+
+  try {
+    for (let index = 0; index < args.length; index += 1) {
+      const arg = args[index] ?? "";
+      const [flag = "", inline] = arg.startsWith("--")
+        ? [arg.split("=", 1)[0], arg.includes("=")]
+        : [arg, false];
+      // A result line may start with a dash or be empty: taken as it comes.
+      const value = () => {
+        if (inline) return arg.slice(flag.length + 1);
+        index += 1;
+        const next = args[index];
+        if (next === undefined) throw new Error(`${flag} requires a value.`);
+        return next;
+      };
+      if (arg === "-h" || arg === "--help") {
+        printCommandHelp("result", deps.log);
+        return 0;
+      }
+      if (arg === "--json") json = true;
+      else if (arg === "--keep-open") keepOpen = true;
+      else if (flag === "--state") state = value();
+      else if (flag === "--line") line = value();
+      else if (flag === "--answer-file") answerFile = value();
+      else if (flag === "--state-file") env.ROUGHDRAFT_STATE_FILE = value();
+      else if (flag === "--state-dir") env.ROUGHDRAFT_STATE_DIR = value();
+      else if (arg.startsWith("-")) throw new Error(`Unknown flag: ${arg}`);
+      else positionals.push(arg);
+    }
+  } catch (error) {
+    deps.error(error instanceof Error ? error.message : "Invalid usage.");
+    return USAGE_ERROR;
+  }
+  const [page, ...extra] = positionals;
+  if (!page || extra.length > 0 || !isPageResultState(state)) {
+    deps.error(RESULT_USAGE);
+    return USAGE_ERROR;
+  }
+  const pagePath = path.resolve(deps.cwd, page);
+  if (tabDocumentKind(pagePath) !== "html") {
+    deps.error(`A result is for an .html page: ${pagePath}`);
+    return USAGE_ERROR;
+  }
+
+  deps = { ...deps, env };
+  let failure = "Roughdraft is not running";
+  try {
+    const server = await findReusableServer(deps);
+    if (server) {
+      const response = await deps.fetchImpl(
+        new URL("/api/page-round/result", server.url),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: pagePath,
+            state,
+            ...(line === undefined ? {} : { line }),
+            ...(answerFile
+              ? { answerFile: path.resolve(deps.cwd, answerFile) }
+              : {}),
+            ...(keepOpen ? { keepOpen: true } : {}),
+          }),
+          signal: AbortSignal.timeout(TABS_API_TIMEOUT_MS),
+        },
+      );
+      const payload = (await response.json().catch(() => null)) as {
+        page?: PageRoundView;
+        error?: string;
+      } | null;
+      if (response.ok && payload?.page) {
+        const { round } = payload.page;
+        if (json) {
+          emitJson(deps.log, { recorded: true, path: pagePath, round, state });
+        } else {
+          deps.log(`Recorded ${state} for round ${round} of ${pagePath}.`);
+        }
+        return 0;
+      }
+      failure =
+        payload?.error ??
+        "This Roughdraft server does not take results: restart it";
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+  }
+  const message = `Result not recorded: ${failure}`;
+  if (json) {
+    emitJson(deps.log, { recorded: false, path: pagePath, error: message });
+  }
+  deps.error(message);
+  return 1;
+}
+
+/** `roughdraft status <page.html>`: the page's round. */
+async function printPageStatus(
+  deps: CliDependencies,
+  server: ReusableServer,
+  pagePath: string,
+  json: boolean,
+): Promise<number> {
+  const url = new URL("/api/page-round", server.url);
+  url.searchParams.set("path", pagePath);
+  const payload = (await deps
+    .fetchImpl(url, { signal: AbortSignal.timeout(TABS_API_TIMEOUT_MS) })
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null)) as { page?: PageRoundView | null } | null;
+  if (!payload) {
+    deps.error("This Roughdraft server does not keep page rounds: restart it.");
+    return 1;
+  }
+  if (json) {
+    emitJson(deps.log, {
+      ...buildServerStatusJson(server, getServerStateFilePath(deps.env)),
+      page: payload.page ?? { path: pagePath, state: null },
+    });
+    return 0;
+  }
+  if (!payload.page) {
+    deps.log(`${pagePath} was never opened with --backend.`);
+    return 1;
+  }
+  const { round, state, line, at } = payload.page;
+  deps.log(`Page: ${pagePath}`);
+  deps.log(`Round ${round}: ${state}${line ? ` (${line})` : ""} since ${at}`);
+  return 0;
 }
 
 const TABS_USAGE =
@@ -3693,8 +4029,8 @@ async function runTabs(
     deps.error(TABS_USAGE);
     return USAGE_ERROR;
   }
-  if (options.backend !== undefined && action !== "add") {
-    deps.error("--backend only goes with `tabs add`.");
+  if ((options.backend !== undefined || options.newRound) && action !== "add") {
+    deps.error("--backend and --new-round only go with `tabs add`.");
     return USAGE_ERROR;
   }
   let target: ResolvedTargetPath;
@@ -3732,6 +4068,8 @@ async function runTabs(
         },
       ],
       now: true,
+      ...(options.newRound ? { newRound: true } : {}),
+      ...(options.noFocus ? { noFocus: true } : {}),
       ...(options.window ? { windowId: options.window } : {}),
       orcaTarget: resolveOrcaTarget(deps.env),
     });
@@ -3745,15 +4083,17 @@ async function runTabs(
       : null;
     if (windowUrl && !options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1") {
       try {
-        openMode = await openTabWindowUrl(deps, windowUrl);
+        openMode = await openTabWindowUrl(deps, windowUrl, !options.noFocus);
       } catch (error) {
         if (!(error instanceof OrcaTabRequiredError)) throw error;
         deps.error(error.message);
         return 1;
       }
     }
+    const pageResult = payload.results[0];
+    if (pageResult?.problem) deps.error(pageResult.problem);
     if (isHtml) {
-      const hasBackend = payload.results[0]?.hasBackend;
+      const hasBackend = pageResult?.hasBackend;
       if (hasBackend === undefined) {
         deps.error(
           "This Roughdraft server is too old to show HTML pages: restart it.",
@@ -3777,6 +4117,7 @@ async function runTabs(
         ...(payload.windowId ? { windowId: payload.windowId } : {}),
         ...(windowUrl ? { url: windowUrl } : {}),
         ...(openMode ? { openMode } : {}),
+        ...pageRoundJson(pageResult),
       });
       return 0;
     }
@@ -3785,8 +4126,13 @@ async function runTabs(
         ? describeOpenedDocument(openMode ?? "disabled", windowUrl)
         : status === "focused"
           ? `Already open, focused: ${target.openPath}`
-          : `Added to the open Roughdraft window: ${target.openPath}`,
+          : status === "already-open"
+            ? `Already open: ${target.openPath}`
+            : `Added to the open Roughdraft window: ${target.openPath}`,
     );
+    if (pageResult?.round !== undefined) {
+      deps.log(describePageRound(pageResult));
+    }
     return 0;
   }
 
@@ -4117,7 +4463,12 @@ function runUnanswered(
     return 0;
   }
   for (const comment of comments) {
-    const anchor = comment.anchor ? ` on "${comment.anchor}"` : "";
+    const anchor =
+      comment.kind === "page"
+        ? `  ${comment.text}`
+        : comment.anchor
+          ? ` on "${comment.anchor}"`
+          : "";
     deps.log(
       `${relativeDisplayPath(deps.cwd, comment.path)}  ${comment.id}  ${formatAge(comment.ageMinutes)}${anchor}`,
     );
@@ -4546,6 +4897,10 @@ export async function runCli(
         return 1;
       }
 
+      if (documentPath && tabDocumentKind(documentPath) === "html") {
+        return printPageStatus(deps, server, documentPath, json);
+      }
+
       if (documentPath) {
         const document = await describeOpenDocument(server, documentPath, deps);
         if (json) {
@@ -4807,6 +5162,24 @@ export async function runCli(
         return USAGE_ERROR;
       }
 
+      try {
+        for (const entry of options.positionals) {
+          const { openPath } = resolveTargetPath(entry, { tab: true });
+          if (
+            tabDocumentKind(openPath) === "html" &&
+            (options.comments || options.afterSequence !== undefined)
+          ) {
+            deps.error(
+              `--comments and --after are for markdown documents: ${openPath} is an HTML page, which has no comments.`,
+            );
+            return USAGE_ERROR;
+          }
+        }
+      } catch (error) {
+        deps.error(error instanceof Error ? error.message : "Invalid path.");
+        return 1;
+      }
+
       deps = applyWatchEnvOverrides(deps, options);
       const json = parsed.global.json || options.json;
       shouldPrintUpdateNotice = !json;
@@ -4829,6 +5202,10 @@ export async function runCli(
         );
       }
       return runWatch(deps, options.positionals[0] ?? "", options, json);
+    }
+
+    if (command === "result") {
+      return runResult(deps, rest, parsed.global.json);
     }
 
     if (command === "reply") {
@@ -4894,6 +5271,7 @@ export async function runCli(
       let options: ParsedCommandOptions;
       try {
         options = parseCommandOptions(rest, {
+          allowBackend: true,
           allowOpen: true,
           allowPort: true,
           allowSince: true,
@@ -4961,11 +5339,37 @@ export async function runCli(
       const resolvedTargets: ResolvedTargetPath[] = [];
       for (const entry of targets) {
         try {
-          resolvedTargets.push(resolveTargetPath(entry));
+          resolvedTargets.push(
+            resolveTargetPath(entry, { tab: options.backend !== undefined }),
+          );
         } catch (error) {
           deps.error(error instanceof Error ? error.message : "Invalid path.");
           return 1;
         }
+      }
+      const pages = resolvedTargets.filter(
+        (entry) => tabDocumentKind(entry.openPath) === "html",
+      );
+      if (options.backend !== undefined && pages.length !== 1) {
+        deps.error("--backend goes with exactly one .html page.");
+        return USAGE_ERROR;
+      }
+      if (options.newRound && pages.length === 0) {
+        deps.error("--new-round goes with an .html page and its --backend.");
+        return USAGE_ERROR;
+      }
+      const pagePath = pages[0]?.openPath ?? null;
+      if (
+        pagePath &&
+        (options.loop ||
+          options.comments ||
+          options.afterSequence !== undefined ||
+          options.printUrl)
+      ) {
+        deps.error(
+          "--loop, --comments, --after and --print-url are for markdown documents, not for an HTML page.",
+        );
+        return USAGE_ERROR;
       }
 
       const { projectDir, openPath } = resolvedTargets[0] as ResolvedTargetPath;
@@ -4977,6 +5381,12 @@ export async function runCli(
           ? deps.env.ROUGHDRAFT_HOST.trim()
           : "";
       if (remoteHost.length > 0) {
+        if (pagePath) {
+          deps.error(
+            "ROUGHDRAFT_HOST opens markdown files only: an HTML page needs its own server on this computer.",
+          );
+          return USAGE_ERROR;
+        }
         if (several) {
           deps.error(
             "ROUGHDRAFT_HOST opens one file at a time: a remote session has no tab window.",
@@ -5012,6 +5422,19 @@ export async function runCli(
         baseUrl = buildPublicBaseUrl(result.server.port);
       }
 
+      const backend = options.backend
+        ? parseTabBackendUrl(
+            options.backend,
+            Number(new URL(liveDevFrontend?.apiUrl ?? baseUrl).port),
+          )
+        : null;
+      if (pagePath && !backend) {
+        deps.error(
+          "--backend needs the local http URL the page's own server printed.",
+        );
+        return USAGE_ERROR;
+      }
+
       const targetUrl = buildTargetUrl(baseUrl, openPath, sessionLabel, since);
       if (!several) {
         warnBeforeReusingAnotherSessionsTab(
@@ -5024,19 +5447,25 @@ export async function runCli(
       let openMode: OpenMode = "disabled";
       let tabResults: TabOpenResultPayload[] | null = null;
       let windowUrl: string | null = null;
-      if (!options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1") {
+      const showWindow = !options.noOpen && deps.env.ROUGHDRAFT_NO_OPEN !== "1";
+      // A page's round starts on the server even when no window opens here.
+      const tabTargets = showWindow ? resolvedTargets : pages;
+      if (tabTargets.length > 0) {
         try {
           const tabsResponse = await postTabsApi(
             deps,
             baseUrl,
             "/api/tabs/open",
             {
-              tabs: resolvedTargets.map((entry) => ({
+              tabs: tabTargets.map((entry) => ({
                 path: entry.openPath,
+                ...(entry.openPath === pagePath ? { backend } : {}),
                 ...(sessionLabel ? { label: sessionLabel } : {}),
                 ...(since ? { since } : {}),
               })),
               ...(options.now ? { now: true } : {}),
+              ...(options.newRound ? { newRound: true } : {}),
+              ...(options.noFocus ? { noFocus: true } : {}),
               orcaTarget: resolveOrcaTarget(deps.env),
             },
           );
@@ -5044,11 +5473,19 @@ export async function runCli(
             tabResults = tabsResponse.results;
             if (tabsResponse.url) {
               windowUrl = new URL(tabsResponse.url, baseUrl).toString();
-              openMode = await openTabWindowUrl(deps, windowUrl);
+              if (showWindow) {
+                openMode = await openTabWindowUrl(
+                  deps,
+                  windowUrl,
+                  !options.noFocus,
+                );
+              }
             } else if (
               tabResults.some(
                 (entry) =>
-                  entry.status === "added" || entry.status === "focused",
+                  entry.status === "added" ||
+                  entry.status === "focused" ||
+                  entry.status === "already-open",
               )
             ) {
               openMode = "existing-window";
@@ -5070,7 +5507,7 @@ export async function runCli(
                 sessionLabel,
               });
             }
-          } else if (several) {
+          } else if (several || pagePath) {
             deps.error(
               "This Roughdraft server does not support tab windows: restart it, or open the files one by one.",
             );
@@ -5089,6 +5526,15 @@ export async function runCli(
           return 1;
         }
       }
+
+      const pageResult = tabResults?.find((entry) => entry.path === pagePath);
+      if (pagePath && pageResult?.round === undefined) {
+        deps.error(
+          "This Roughdraft server is too old to review HTML pages: restart it.",
+        );
+        return 1;
+      }
+      if (pageResult?.problem) deps.error(pageResult.problem);
 
       if (result?.portChanged) {
         const message = `Preferred port ${getPreferredPort(deps.env)} is busy, using ${result.server.port}.`;
@@ -5129,7 +5575,10 @@ export async function runCli(
             deps.log(
               `Already open${name}, focused in the Roughdraft window${name ? "" : `: ${entry.path}`}.`,
             );
+          } else if (entry.status === "already-open") {
+            deps.log(`Already open${name || `: ${entry.path}`}.`);
           }
+          if (entry.round !== undefined) deps.log(describePageRound(entry));
         }
         if (windowUrl) deps.log(describeOpenedDocument(openMode, windowUrl));
       };
@@ -5146,7 +5595,12 @@ export async function runCli(
         }
       };
 
-      const shouldWatch = !options.noWatch && !options.printUrl;
+      // Nothing is left to wait for on a page that is only shown.
+      const watched = resolvedTargets.filter(
+        (entry) => entry.openPath !== pagePath || !pageResult?.viewOnly,
+      );
+      const shouldWatch =
+        !options.noWatch && !options.printUrl && watched.length > 0;
 
       if (shouldWatch) {
         if (!json) {
@@ -5165,11 +5619,15 @@ export async function runCli(
         }
 
         shouldPrintUpdateNotice = false;
-        if (several) {
+        if (watched.length > 1) {
           return runWatchMany(
             deps,
-            targets,
+            watched.map((entry) => entry.openPath),
             {
+              pageSequences:
+                pagePath && pageResult?.sequence !== undefined
+                  ? new Map([[pagePath, pageResult.sequence]])
+                  : undefined,
               batchWindowSeconds: options.batchWindowSeconds,
               replay: options.replay,
               timeoutSeconds: options.timeoutSeconds,
@@ -5182,18 +5640,26 @@ export async function runCli(
           batchWindowSeconds: options.batchWindowSeconds,
           batchWindowExplicit: options.batchWindowExplicit,
           comments: options.comments,
-          afterSequence: options.afterSequence,
+          afterSequence:
+            watched[0]?.openPath === pagePath
+              ? pageResult?.sequence
+              : options.afterSequence,
           help: false,
           json,
           loop: options.loop,
-          positionals: [target],
+          positionals: [],
           replay: options.replay,
           serverUrl: liveDevFrontend?.apiUrl ?? undefined,
           stateDir: options.stateDir,
           stateFile: options.stateFile,
           timeoutSeconds: options.timeoutSeconds,
         };
-        return runWatch(deps, target, watchOptions, json);
+        return runWatch(
+          deps,
+          watched[0]?.openPath ?? target,
+          watchOptions,
+          json,
+        );
       }
 
       if (json) {
@@ -5216,6 +5682,7 @@ export async function runCli(
             queued: true,
             releaseAt: only.releaseAt ?? null,
             path: openPath,
+            ...pageRoundJson(only),
           });
           return 0;
         }
@@ -5225,6 +5692,7 @@ export async function runCli(
           serverUrl: baseUrl,
           path: openPath,
           openMode,
+          ...pageRoundJson(only),
         });
         return 0;
       }

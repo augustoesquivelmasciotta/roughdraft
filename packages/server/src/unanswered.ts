@@ -6,6 +6,13 @@ import {
   type RfmReviewItem,
 } from "@roughdraft/rfm";
 import {
+  PageRoundStore,
+  type PageRoundView,
+  resolvePageAnswerTimeoutMs,
+} from "./page-rounds.js";
+import { extractHtmlTitle } from "./tab-metadata.js";
+import { tabDocumentKind } from "./tab-pages.js";
+import {
   defaultStateDir,
   parseTaskItems,
   type RecordedTick,
@@ -14,21 +21,22 @@ import {
 
 /**
  * One reviewer entry that no agent has answered since: a comment, a reply, a
- * suggestion edit, or a box the reviewer ticked.
+ * suggestion edit, or a box the reviewer ticked. Or an HTML page whose round
+ * the reviewer has not finished.
  */
 export interface UnansweredComment {
   path: string;
-  /** For a tick, `tick:<short hash of the item text>`. */
+  /** For a tick, `tick:<short hash of the item text>`; for a page, `round:<n>`. */
   id: string;
-  kind: "comment" | "reply" | "suggestion" | "tick";
+  kind: "comment" | "reply" | "suggestion" | "tick" | "page";
   author: string | null;
   /** The `at=` of the comment; null when it has none. */
   at: string | null;
   /** Whole minutes since `at`; null when `at` is missing or unreadable. */
   ageMinutes: number | null;
-  /** The text the thread is anchored to, shortened; for a tick, the item's text. */
+  /** The text the thread is anchored to, shortened; for a tick, the item's text; for a page, its title. */
   anchor: string;
-  /** The entry's own text, shortened; for a suggestion, the proposed text. */
+  /** The entry's own text, shortened; for a suggestion, the proposed text; for a page, its state and why it was not saved. */
   text: string;
 }
 
@@ -253,6 +261,40 @@ export function listMarkdownFiles(directory: string): string[] {
   return found;
 }
 
+/** The entry of a page still waiting for its reviewer; null when it is not. */
+function pageWaiting(
+  round: PageRoundView,
+  targets: string[],
+  now: number,
+): UnansweredComment | null {
+  if (round.state !== "open" && round.state !== "not-saved") return null;
+  const wanted = targets.some((target) => {
+    const base = path.resolve(target).normalize("NFC");
+    const inside = path.relative(base, round.path);
+    return (
+      inside === "" || (!inside.startsWith("..") && !path.isAbsolute(inside))
+    );
+  });
+  if (!wanted) return null;
+  let title: string | null;
+  try {
+    title = extractHtmlTitle(fs.readFileSync(round.path, "utf8"));
+  } catch {
+    // The page is gone: nothing is left to finish.
+    return null;
+  }
+  return {
+    path: round.path,
+    id: `round:${round.round}`,
+    kind: "page",
+    author: null,
+    at: round.at,
+    ageMinutes: Math.max(0, Math.floor((now - Date.parse(round.at)) / 60_000)),
+    anchor: excerpt(title),
+    text: excerpt(round.line ? `${round.state}: ${round.line}` : round.state),
+  };
+}
+
 export interface ScanUnansweredResult {
   comments: UnansweredComment[];
   /** Paths that could not be read, with why; they do not stop the scan. */
@@ -273,9 +315,8 @@ export function scanUnanswered(
     stateDir?: string;
   } = {},
 ): ScanUnansweredResult {
-  const tickStore = TickStore.forStateDir(
-    options.stateDir ?? defaultStateDir(),
-  );
+  const stateDir = options.stateDir ?? defaultStateDir();
+  const tickStore = TickStore.forStateDir(stateDir);
   const problems: string[] = [];
   const files: string[] = [];
   for (const target of targets) {
@@ -290,8 +331,8 @@ export function scanUnanswered(
       files.push(...listMarkdownFiles(target));
     } else if (stat.isFile() && target.toLowerCase().endsWith(".md")) {
       files.push(target);
-    } else {
-      problems.push(`Not a Markdown file or directory: ${target}`);
+    } else if (!stat.isFile() || tabDocumentKind(target) !== "html") {
+      problems.push(`Not a Markdown file, HTML page or directory: ${target}`);
     }
   }
 
@@ -321,6 +362,16 @@ export function scanUnanswered(
       }
       comments.push(comment);
     }
+  }
+  const now = options.now ?? Date.now();
+  const pages = new PageRoundStore(stateDir, {
+    answerTimeoutMs: resolvePageAnswerTimeoutMs(),
+    now: () => now,
+  });
+  for (const round of pages.list()) {
+    const waiting = pageWaiting(round, targets, now);
+    if (waiting && (waiting.ageMinutes ?? 0) >= (options.olderThanMinutes ?? 0))
+      comments.push(waiting);
   }
   return { comments, problems };
 }

@@ -3081,6 +3081,309 @@ describe("cli", () => {
     expect(topHelp.logs.join("\n")).toContain("reply <path>");
   });
 
+  describe("HTML pages with a server of their own", () => {
+    let page: string;
+    let backend: string;
+    let pageServer: Server;
+    let frameHeaders: Record<string, string>;
+
+    beforeEach(async () => {
+      page = path.join(projectDir, "page.html");
+      fs.writeFileSync(page, "<title>Pick one</title>\n");
+      frameHeaders = {};
+      pageServer = createHttpServer((_req, res) => {
+        res.writeHead(200, frameHeaders).end("<title>Pick one</title>");
+      });
+      await new Promise<void>((resolve) =>
+        pageServer.listen(0, "127.0.0.1", () => resolve()),
+      );
+      const { port } = pageServer.address() as { port: number };
+      backend = `http://127.0.0.1:${port}/?token=t`;
+    });
+    afterEach(async () => {
+      pageServer.closeAllConnections();
+      await new Promise((resolve) => pageServer.close(resolve));
+    });
+
+    function api(route: string, body?: unknown, headers = {}) {
+      const { port } = JSON.parse(
+        fs.readFileSync(
+          getServerStateFilePath({ ROUGHDRAFT_STATE_DIR: stateDir }),
+          "utf8",
+        ),
+      ) as { port: number };
+      return fetch(`http://localhost:${port}${route}`, {
+        method: body ? "POST" : "GET",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    }
+
+    async function currentRound() {
+      const response = await api(
+        `/api/page-round?path=${encodeURIComponent(page)}`,
+      );
+      return ((await response.json()) as { page: Record<string, unknown> })
+        .page;
+    }
+
+    async function tabEvent(type: string, round = 1) {
+      const response = await api("/api/page-round/event", {
+        path: page,
+        round,
+        type,
+      });
+      expect(response.status).toBe(200);
+    }
+
+    const openPage = (
+      test: ReturnType<typeof createTestDependencies>,
+      ...flags: string[]
+    ) =>
+      runCli(
+        ["open", page, "--backend", backend, "--no-watch", ...flags],
+        test.deps,
+      );
+
+    /** Starts a watch and resolves once it is waiting on the server. */
+    async function startWatch(...flags: string[]) {
+      const test = createTestDependencies();
+      let waiting = () => {};
+      const isWaiting = new Promise<void>((resolve) => {
+        waiting = resolve;
+      });
+      const fetchImpl = test.deps.fetchImpl;
+      test.deps.fetchImpl = (input, init) => {
+        const reply = fetchImpl(input, init);
+        if (String(input).endsWith("/api/review-events/watch")) {
+          setTimeout(waiting, 100);
+        }
+        return reply;
+      };
+      const exit = runCli(["watch", page, "--json", ...flags], test.deps);
+      await isWaiting;
+      return { exit, test };
+    }
+
+    it("opens a round, and the watch returns what the page's server reports", async () => {
+      const test = createTestDependencies();
+      expect(await openPage(test)).toBe(0);
+      expect(test.errors).toEqual([]);
+      expect(await currentRound()).toMatchObject({ round: 1, state: "open" });
+      const watch = await startWatch("--timeout", "20");
+      await tabEvent("finish");
+      const report = createTestDependencies();
+
+      expect(
+        await runCli(
+          [
+            "result",
+            page,
+            "--state",
+            "saved",
+            "--line",
+            "3 choices stored.",
+            "--answer-file",
+            "page-answer.json",
+          ],
+          report.deps,
+        ),
+      ).toBe(0);
+
+      expect(await watch.exit).toBe(0);
+      expect(parseOnlyJsonLog(watch.test.logs)).toEqual({
+        path: page,
+        round: 1,
+        state: "saved",
+        line: "3 choices stored.",
+        answerFile: path.join(projectDir, "page-answer.json"),
+        at: expect.stringMatching(/^\d{4}-/),
+      });
+    });
+
+    it.each([
+      ["partly-saved", "2 of 3 applied"],
+      ["dismissed", null],
+    ])("returns a round that ends as %s", async (state, line) => {
+      await openPage(createTestDependencies());
+      const watch = await startWatch("--timeout", "20");
+
+      if (line === null) {
+        await tabEvent("dismissed");
+      } else {
+        await runCli(
+          ["result", page, "--state", state, "--line", line],
+          createTestDependencies().deps,
+        );
+      }
+
+      expect(await watch.exit).toBe(0);
+      expect(parseOnlyJsonLog(watch.test.logs)).toMatchObject({
+        round: 1,
+        state,
+        line,
+      });
+    });
+
+    it("keeps the watch waiting through not-saved, until it times out", async () => {
+      await openPage(createTestDependencies());
+      const watch = await startWatch("--timeout", "1");
+      await runCli(
+        ["result", page, "--state", "not-saved", "--line", "disk full"],
+        createTestDependencies().deps,
+      );
+
+      expect(await watch.exit).toBe(1);
+      expect(parseOnlyJsonLog(watch.test.logs)).toEqual({
+        path: page,
+        timedOut: true,
+      });
+    });
+
+    it("answers at once for a finished round only with --replay", async () => {
+      await openPage(createTestDependencies());
+      await runCli(
+        ["result", page, "--state", "saved"],
+        createTestDependencies().deps,
+      );
+
+      const fresh = createTestDependencies();
+      expect(
+        await runCli(["watch", page, "--json", "--timeout", "0.2"], fresh.deps),
+      ).toBe(1);
+      const replay = createTestDependencies();
+      expect(
+        await runCli(["watch", page, "--json", "--replay"], replay.deps),
+      ).toBe(0);
+      expect(parseOnlyJsonLog(replay.logs)).toMatchObject({ state: "saved" });
+    });
+
+    it("reopens a round as the same one, and starts another only with --new-round", async () => {
+      await openPage(createTestDependencies());
+      await tabEvent("dismissed");
+      await openPage(createTestDependencies());
+      expect(await currentRound()).toMatchObject({ round: 1, state: "open" });
+
+      await runCli(
+        ["result", page, "--state", "saved"],
+        createTestDependencies().deps,
+      );
+      await openPage(createTestDependencies());
+      expect(await currentRound()).toMatchObject({
+        round: 1,
+        state: "saved",
+        viewOnly: true,
+      });
+
+      await openPage(createTestDependencies(), "--new-round");
+      expect(await currentRound()).toMatchObject({
+        round: 2,
+        state: "open",
+        viewOnly: false,
+      });
+    });
+
+    it("refuses a result with no round open, twice, or with no server", async () => {
+      const stopped = createTestDependencies();
+      expect(
+        await runCli(["result", page, "--state", "saved"], stopped.deps),
+      ).toBe(1);
+      expect(stopped.errors.join()).toContain("Roughdraft is not running");
+
+      await openPage(createTestDependencies());
+      const other = path.join(projectDir, "other.html");
+      const unopened = createTestDependencies();
+      expect(
+        await runCli(["result", other, "--state", "saved"], unopened.deps),
+      ).toBe(1);
+      expect(unopened.errors.join()).toContain("No review of");
+
+      const report = ["result", page, "--state", "saved"];
+      expect(await runCli(report, createTestDependencies().deps)).toBe(0);
+      const again = createTestDependencies();
+      expect(await runCli(report, again.deps)).toBe(1);
+      expect(again.errors.join()).toContain("already saved");
+    });
+
+    it.each([
+      ["another origin", { Origin: "https://evil.example" }],
+      ["the page's own server", { "Sec-Fetch-Site": "same-site" }],
+      ["Roughdraft's own origin", { "Sec-Fetch-Site": "same-origin" }],
+    ])("refuses a result a browser sends from %s", async (_name, headers) => {
+      await openPage(createTestDependencies());
+
+      const response = await api(
+        "/api/page-round/result",
+        { path: page, state: "saved" },
+        headers,
+      );
+
+      expect(response.status).toBe(403);
+      expect(await currentRound()).toMatchObject({ state: "open" });
+    });
+
+    it("refuses to finish a round for a page of another origin", async () => {
+      await openPage(createTestDependencies());
+
+      const response = await api(
+        "/api/page-round/event",
+        { path: page, round: 1, type: "finish" },
+        { Origin: new URL(backend).origin, "Sec-Fetch-Site": "same-site" },
+      );
+
+      expect(response.status).toBe(403);
+      expect(await currentRound()).toMatchObject({ state: "open" });
+    });
+
+    it("says that the page's server refuses to be framed", async () => {
+      frameHeaders = { "X-Frame-Options": "DENY" };
+      const test = createTestDependencies();
+
+      expect(await openPage(test)).toBe(0);
+
+      expect(test.errors.join()).toContain(
+        "does not allow showing the page inside Roughdraft",
+      );
+    });
+
+    it("lists the page as unanswered until it is finished", async () => {
+      await openPage(createTestDependencies());
+      const unanswered = async () => {
+        const test = createTestDependencies();
+        const appState = path.join(tempDir, "app-state");
+        await runCli(
+          ["unanswered", projectDir, "--json", "--state-dir", appState],
+          test.deps,
+        );
+        return JSON.parse(test.logs[0] ?? "[]") as unknown;
+      };
+
+      expect(await unanswered()).toEqual([
+        expect.objectContaining({
+          path: page,
+          id: "round:1",
+          kind: "page",
+          anchor: "Pick one",
+          text: "open",
+        }),
+      ]);
+      await runCli(
+        ["result", page, "--state", "saved"],
+        createTestDependencies().deps,
+      );
+      expect(await unanswered()).toEqual([]);
+    });
+
+    it("explains a watch on something that is no document", async () => {
+      for (const target of ["missing.html", "notes.txt"]) {
+        const test = createTestDependencies();
+        const exitCode = await runCli(["watch", target], test.deps);
+        expect(exitCode).not.toBe(0);
+        expect(test.errors.join()).toContain(target);
+      }
+    });
+  });
+
   describe("tab windows and the batch queue", () => {
     function portOf(env: NodeJS.ProcessEnv) {
       return (
@@ -3317,7 +3620,10 @@ describe("cli", () => {
       expect(JSON.parse(test.logs.join("\n"))).toMatchObject({
         windows: [{ tabs: [{ path: page, kind: "html" }] }],
       });
-      expect(test.errors).toEqual([]);
+      // Nothing listens on that URL here: the command says so, and still adds.
+      expect(test.errors).toEqual([
+        "The page's server does not answer. Start it and open the page again.",
+      ]);
     });
 
     it("warns when a page that calls /api/ is added with no backend", async () => {

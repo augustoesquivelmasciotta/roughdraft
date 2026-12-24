@@ -74,6 +74,8 @@ export interface WaitForReviewEventsOptions {
    * carrying the signal's reason (a string or an Error message).
    */
   signal?: AbortSignal;
+  /** Sequences are kept on disk: a restarted server goes on counting. */
+  durableSequence?: boolean;
   /** A server restart (a new instanceId) ends the wait instead of continuing. */
   failOnRestart?: boolean;
   /** Called once when a poll first fails to reach the server. */
@@ -263,7 +265,7 @@ export async function waitForReviewEvents(
           { restarted: true },
         );
       }
-      if (restarted && !fromNow) {
+      if (restarted && !fromNow && !options.durableSequence) {
         // The poll was filtered with the old server's cursor. Every event
         // the new server has happened after the restart, so after this
         // wait began: take them all.

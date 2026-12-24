@@ -72,6 +72,7 @@ describe("HTML pages as tabs", () => {
     expect(await describeTab(restarted)).toEqual({
       path: page,
       backend,
+      round: 1,
       title: "Tareas & más",
       blocking: false,
     });

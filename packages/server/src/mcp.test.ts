@@ -78,6 +78,85 @@ describe("mcp", () => {
     expect(result).toMatchObject({ done: true, doneReason: "threads-cleared" });
   });
 
+  it("returns the end of an HTML page's round from the review watch", async () => {
+    const page = path.join(projectDir, "page.html");
+    fs.writeFileSync(page, "<title>Page</title>");
+    const end = {
+      path: page,
+      round: 2,
+      state: "partly-saved",
+      line: "1 of 2 applied",
+      answerFile: null,
+      at: "2026-12-20T12:00:00.000Z",
+    };
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        events: [{ type: "page.finished", sequence: 4, ...end }],
+        timedOut: false,
+        nextSequence: 5,
+      });
+    };
+
+    const result = await callTool(
+      "roughdraft_watch_review_events",
+      { documentPath: page, replay: true },
+      { ROUGHDRAFT_STATE_FILE: stateFile },
+      fetchImpl,
+    );
+
+    expect(result).toEqual({ documentPath: page, timedOut: false, ...end });
+    expect(bodies[0]).toMatchObject({ fromNow: false });
+  });
+
+  it("opens an HTML page with its backend, and says when it is missing", async () => {
+    const page = path.join(projectDir, "page.html");
+    fs.writeFileSync(page, "<title>Page</title>");
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/api/tabs/open")) {
+        bodies.push(JSON.parse(String(init?.body)));
+      }
+      return Response.json({ results: [], windowUrls: [], url: null });
+    };
+    const open = (args: Record<string, unknown>) =>
+      callTool(
+        "roughdraft_open_tabs",
+        { paths: [page], ...args },
+        { ROUGHDRAFT_STATE_FILE: stateFile },
+        fetchImpl,
+      );
+
+    await expect(open({})).rejects.toThrow(/backend/);
+    await open({ backend: "http://127.0.0.1:4100/?token=t", newRound: true });
+
+    expect(bodies).toEqual([
+      expect.objectContaining({
+        newRound: true,
+        tabs: [
+          expect.objectContaining({
+            path: page,
+            backend: "http://127.0.0.1:4100/?token=t",
+          }),
+        ],
+      }),
+    ]);
+  });
+
+  it("refuses the comment tools for an HTML page", async () => {
+    const page = path.join(projectDir, "page.html");
+    fs.writeFileSync(page, "<title>Page</title>");
+
+    await expect(
+      callTool(
+        "roughdraft_get_review_index",
+        { documentPath: page },
+        { ROUGHDRAFT_STATE_FILE: stateFile },
+      ),
+    ).rejects.toThrow(/HTML page, which has no comments/);
+  });
+
   it("bounds each review watch poll and forwards a caller's shorter timeout", async () => {
     const requestBodies: Array<Record<string, unknown>> = [];
     const fetchImpl: typeof fetch = async (_input, init) => {

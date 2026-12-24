@@ -60,6 +60,8 @@ export type TabCommand =
       tabs: { path: string; label: string | null; since: string | null }[];
     }
   | { type: "focus"; path: string }
+  /** The tab stays where it is and asks again where its page loads from. */
+  | { type: "refresh"; path: string }
   | { type: "close"; path: string };
 
 export interface QueuedTab {
@@ -95,6 +97,8 @@ interface TabWindow {
 export type TabOpenStatus =
   | "added"
   | "focused"
+  /** Its tab is open and stays behind (`noFocus`). */
+  | "already-open"
   | "queued"
   | "open-window"
   /** A plain single-document page shows it: the caller delivers an open request. */
@@ -111,6 +115,8 @@ export interface TabOpenRequest {
   tabs: TabInput[];
   now?: boolean;
   windowId?: string;
+  /** Leave a tab that is already open where it is. */
+  noFocus?: boolean;
   orcaTarget?: OrcaTargetSnapshot | null;
   /**
    * The windows the caller can see: a live window outside this list is not
@@ -370,10 +376,13 @@ export class TabWindowRegistry {
     for (const tab of inputs.values()) {
       const holder = this.findHolder(tab.path, now, canReuse);
       if (holder) {
-        holder.pending.push({ type: "focus", path: tab.path });
+        holder.pending.push({
+          type: request.noFocus ? "refresh" : "focus",
+          path: tab.path,
+        });
         resultByPath.set(normalizePath(tab.path), {
           path: tab.path,
-          status: "focused",
+          status: request.noFocus ? "already-open" : "focused",
           windowId: holder.id,
         });
         continue;

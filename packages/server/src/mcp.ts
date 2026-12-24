@@ -9,9 +9,11 @@ import {
 } from "@roughdraft/rfm";
 import { DOCUMENT_MODES, isDocumentMode } from "./document-mode.js";
 import { resolveOrcaTarget } from "./orca.js";
+import type { PageRoundEnd } from "./page-rounds.js";
 import { replyToComment } from "./review-comments.js";
 import { DEFAULT_COMMENT_BATCH_WINDOW_MS } from "./review-events.js";
 import { waitForReviewEvents } from "./review-watch.js";
+import { tabDocumentKind } from "./tab-pages.js";
 
 interface JsonRpcRequest {
   jsonrpc?: "2.0";
@@ -75,7 +77,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_watch_review_events",
     description:
-      "Block until Roughdraft receives Done Reviewing for a Markdown file. Overall handoff comments are persisted as document-level YAML endmatter comments before the event is emitted. Omit timeoutSeconds to wait indefinitely; long waits are split into bounded polls. With includeComments it also returns as soon as the reviewer writes new comments or replies (comment.added events, gathered over a 3 second window), so you can answer each in its thread with roughdraft_reply_to_comment and call this tool again while the reviewer keeps reading. A comment written between two calls is returned by the next one at once. afterSequence returns only events after that sequence instead.",
+      "Block until Roughdraft receives Done Reviewing for a Markdown file. Overall handoff comments are persisted as document-level YAML endmatter comments before the event is emitted. Omit timeoutSeconds to wait indefinitely; long waits are split into bounded polls. With includeComments it also returns as soon as the reviewer writes new comments or replies (comment.added events, gathered over a 3 second window), so you can answer each in its thread with roughdraft_reply_to_comment and call this tool again while the reviewer keeps reading. A comment written between two calls is returned by the next one at once. afterSequence returns only events after that sequence instead. An HTML page opened with a backend works too: it returns {path, round, state, line, answerFile, at} when the round is saved, partly-saved or dismissed; replay answers at once when it already is saved or partly-saved. saved means the answer is stored, not that an answer meant to be applied later was applied.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -95,6 +97,7 @@ const tools: ToolDefinition[] = [
         batchWindowSeconds: { type: "number" },
         includeComments: { type: "boolean" },
         afterSequence: { type: "number" },
+        replay: { type: "boolean", description: "HTML pages only." },
       },
     },
   },
@@ -115,7 +118,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_open_tabs",
     description:
-      "Open Markdown files as tabs of the one Roughdraft window (the same as `roughdraft open a.md b.md --no-watch`). A file opened while a batch is running waits in a queue and appears with the next batch (every 2 hours by default); `now` adds it at once. With no batch in the last 2 hours the files open at once and start a batch. Each file comes back with a status: added, focused, queued (with releaseAt), open-window or single-page (a plain single-document page already shows it). Wait for the reviews with roughdraft_watch_review_events and paths.",
+      "Open Markdown files as tabs of the one Roughdraft window (the same as `roughdraft open a.md b.md --no-watch`). A file opened while a batch is running waits in a queue and appears with the next batch (every 2 hours by default); `now` adds it at once. With no batch in the last 2 hours the files open at once and start a batch. Each file comes back with a status: added, focused, queued (with releaseAt), open-window or single-page (a plain single-document page already shows it). Wait for the reviews with roughdraft_watch_review_events and paths. One of the paths may be an HTML page that has its own local server: give that server's URL as backend.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -125,6 +128,14 @@ const tools: ToolDefinition[] = [
         now: { type: "boolean" },
         label: { type: "string" },
         since: { type: "string" },
+        backend: {
+          type: "string",
+          description: "The URL the server of the one .html path printed.",
+        },
+        newRound: {
+          type: "boolean",
+          description: "Ask again on a page whose round is finished.",
+        },
       },
     },
   },
@@ -141,7 +152,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_add_tab",
     description:
-      "Add one Markdown file as a tab at once, skipping the batch queue. windowId picks the window (default: the newest live one).",
+      "Add one Markdown file, or one HTML page with the URL of its own server as backend, as a tab at once, skipping the batch queue. windowId picks the window (default: the newest live one).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -150,6 +161,8 @@ const tools: ToolDefinition[] = [
         path: { type: "string" },
         label: { type: "string" },
         since: { type: "string" },
+        backend: { type: "string" },
+        newRound: { type: "boolean" },
         windowId: { type: "string" },
       },
     },
@@ -412,7 +425,7 @@ export async function callTool(
     args.paths.length > 0
   ) {
     const documentPaths = args.paths.map((entry) =>
-      requireDocumentPath({ documentPath: entry }),
+      requireDocumentPath({ documentPath: entry }, { page: true }),
     );
     const server = readServerState(env);
     if (!server) {
@@ -435,8 +448,10 @@ export async function callTool(
                 : 0.25,
           },
           timeoutSeconds,
-          fromNow: true,
+          fromNow: !(isPage(documentPath) && args.replay === true),
+          durableSequence: isPage(documentPath),
         });
+        if (isPage(documentPath)) return pageWatchResult(documentPath, payload);
         const latest = (payload.events ?? []).at(-1) as
           | { doneReason?: string | null }
           | undefined;
@@ -497,18 +512,21 @@ export async function callTool(
       throw new Error("paths is required.");
     }
     const documentPaths = args.paths.map((entry) =>
-      requireDocumentPath({ documentPath: entry }),
+      requireDocumentPath({ documentPath: entry }, { page: true }),
     );
+    const page = pageTabFields(documentPaths, args);
     const server = await requireServer(env, fetchImpl, documentPaths[0]);
     const label = typeof args.label === "string" ? args.label.trim() : "";
     const since = typeof args.since === "string" ? args.since.trim() : "";
     return tabsApi(server, fetchImpl, "POST", "/api/tabs/open", {
       tabs: documentPaths.map((documentPath) => ({
         path: documentPath,
+        ...(isPage(documentPath) ? page.tab : {}),
         ...(label ? { label } : {}),
         ...(since ? { since } : {}),
       })),
       ...(args.now === true ? { now: true } : {}),
+      ...page.request,
       open: true,
       orcaTarget: resolveOrcaTarget(env),
     });
@@ -530,7 +548,11 @@ export async function callTool(
   }
 
   if (name === "roughdraft_add_tab") {
-    const documentPath = requireDocumentPath({ documentPath: args.path });
+    const documentPath = requireDocumentPath(
+      { documentPath: args.path },
+      { page: true },
+    );
+    const page = pageTabFields([documentPath], args);
     const server = await requireServer(env, fetchImpl, documentPath);
     const label = typeof args.label === "string" ? args.label.trim() : "";
     const since = typeof args.since === "string" ? args.since.trim() : "";
@@ -538,10 +560,12 @@ export async function callTool(
       tabs: [
         {
           path: documentPath,
+          ...page.tab,
           ...(label ? { label } : {}),
           ...(since ? { since } : {}),
         },
       ],
+      ...page.request,
       now: true,
       open: true,
       ...(typeof args.windowId === "string" && args.windowId
@@ -578,7 +602,15 @@ export async function callTool(
   }
 
   if (name === "roughdraft_watch_review_events") {
-    const documentPath = requireDocumentPath(args);
+    const documentPath = requireDocumentPath(args, { page: true });
+    if (
+      isPage(documentPath) &&
+      (args.includeComments === true || args.afterSequence !== undefined)
+    ) {
+      throw new Error(
+        "includeComments and afterSequence are for markdown documents: an HTML page has no comments.",
+      );
+    }
     const projectPath =
       typeof args.projectPath === "string"
         ? path.resolve(args.projectPath)
@@ -615,9 +647,13 @@ export async function callTool(
         typeof args.timeoutSeconds === "number"
           ? args.timeoutSeconds
           : undefined,
-      fromNow: afterSequence === undefined,
+      fromNow:
+        afterSequence === undefined &&
+        !(isPage(documentPath) && args.replay === true),
       afterSequence,
+      durableSequence: isPage(documentPath),
     });
+    if (isPage(documentPath)) return pageWatchResult(documentPath, payload);
     // Same done-signal `roughdraft open --loop` reports: the newest event
     // of the round decides it.
     const latest = (payload.events ?? [])
@@ -745,14 +781,65 @@ function objectArgs(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function requireDocumentPath(args: Record<string, unknown>): string {
+function isPage(documentPath: string): boolean {
+  return tabDocumentKind(documentPath) === "html";
+}
+
+/** The backend and round options of the one HTML page in a tab request. */
+function pageTabFields(paths: string[], args: Record<string, unknown>) {
+  const pages = paths.filter(isPage);
+  const backend = typeof args.backend === "string" ? args.backend.trim() : "";
+  if (pages.length > 1 || (pages.length === 1) !== Boolean(backend)) {
+    throw new Error(
+      "An HTML page is opened with backend, the URL its own server printed, one page per call.",
+    );
+  }
+  return {
+    tab: backend ? { backend } : {},
+    request: args.newRound === true ? { newRound: true } : {},
+  };
+}
+
+function pageWatchResult(
+  documentPath: string,
+  payload: { events?: unknown[]; timedOut?: boolean },
+) {
+  const end = payload.events?.at(-1) as Partial<PageRoundEnd> | undefined;
+  return {
+    documentPath,
+    timedOut: payload.timedOut === true,
+    ...(end
+      ? {
+          path: end.path,
+          round: end.round,
+          state: end.state,
+          line: end.line,
+          answerFile: end.answerFile,
+          at: end.at,
+        }
+      : {}),
+  };
+}
+
+function requireDocumentPath(
+  args: Record<string, unknown>,
+  { page = false }: { page?: boolean } = {},
+): string {
   const documentPath = requireString(args, "documentPath");
   const absolutePath = path.resolve(documentPath);
-  if (!absolutePath.toLowerCase().endsWith(".md")) {
+  const html = isPage(absolutePath);
+  if (html && !page) {
+    throw new Error(
+      `This tool is for markdown documents: ${absolutePath} is an HTML page, which has no comments or suggestions.`,
+    );
+  }
+  if (!html && !absolutePath.toLowerCase().endsWith(".md")) {
     throw new Error(`Roughdraft can only read .md files: ${absolutePath}`);
   }
   if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
-    throw new Error(`Markdown file not found: ${absolutePath}`);
+    throw new Error(
+      `${html ? "HTML page" : "Markdown file"} not found: ${absolutePath}`,
+    );
   }
   return absolutePath;
 }

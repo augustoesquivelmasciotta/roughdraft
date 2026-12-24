@@ -239,10 +239,13 @@ export async function openOrcaTab({
   target,
   url,
   run,
+  focus = true,
 }: {
   target: OrcaTarget;
   url: string;
   run: RunOrcaCommand;
+  /** False leaves the tab behind the one in front. */
+  focus?: boolean;
 }): Promise<OrcaTabOpenResult> {
   const { command, worktree } = target;
 
@@ -272,7 +275,7 @@ export async function openOrcaTab({
         { timeoutMs: CREATE_TIMEOUT_MS },
       ).catch(() => undefined);
     }
-    await bringForward(run, command, existing.browserPageId);
+    if (focus) await bringForward(run, command, existing.browserPageId);
     return {
       opened: true,
       reused: true,
@@ -323,7 +326,7 @@ export async function openOrcaTab({
     }
   }
 
-  await bringForward(run, command, browserPageId);
+  if (focus) await bringForward(run, command, browserPageId);
   return { opened: true, reused: false, browserPageId };
 }
 

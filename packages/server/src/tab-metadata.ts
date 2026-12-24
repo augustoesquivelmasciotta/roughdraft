@@ -10,6 +10,8 @@ export interface TabDocumentMetadata {
   path: string;
   /** The server an HTML page is framed from; absent when Roughdraft serves it. */
   backend?: string;
+  /** The round of an HTML page with a server of its own. */
+  round?: number;
   /** The first H1 (an HTML page's `<title>`), or null when the file has none or cannot be read. */
   title: string | null;
   /** Front matter or the review batch gives it severity blocking. */
@@ -137,15 +139,18 @@ export function describeTabDocuments(
   paths: string[],
   ledgerPath: string,
   backendFor: (documentPath: string) => string | null = () => null,
+  roundFor: (documentPath: string) => number | null = () => null,
 ): TabDocumentMetadata[] {
   const blockingPaths = readBlockingLedgerPaths(ledgerPath);
   return paths.map((documentPath) => {
     const blocking = blockingPaths.has(path.resolve(documentPath));
     const kind = tabDocumentKind(documentPath) ?? "markdown";
     const backend = kind === "html" ? backendFor(documentPath) : null;
+    const round = backend ? roundFor(documentPath) : null;
     const described = {
       path: documentPath,
       ...(backend ? { backend } : {}),
+      ...(round === null ? {} : { round }),
     };
     try {
       if (!path.isAbsolute(documentPath) || !tabDocumentKind(documentPath)) {

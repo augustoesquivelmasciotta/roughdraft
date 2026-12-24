@@ -29,7 +29,18 @@ import {
   type RunOrcaCommand,
   runOrcaCommand,
 } from "./orca.js";
-import { refuseForeignPages, runsInSandbox } from "./request-guard.js";
+import { describePageServerProblem } from "./page-check.js";
+import {
+  isPageResultState,
+  type PageRoundEvent,
+  PageRoundStore,
+  resolvePageAnswerTimeoutMs,
+} from "./page-rounds.js";
+import {
+  isBrowserRequest,
+  refuseForeignPages,
+  runsInSandbox,
+} from "./request-guard.js";
 import { detectNewReviewerComments } from "./review-comments.js";
 import { ReviewEventQueue } from "./review-events.js";
 import { ReviewRoundStore } from "./review-round.js";
@@ -115,6 +126,8 @@ interface CreateAppOptions {
   openTabWindow?: OpenTabWindow;
   /** Read the saved tab queue and re-arm its release timer. `createServer` sets it. */
   restoreTabQueue?: boolean;
+  /** How long a finished page may stay silent; defaults to 30 s. */
+  pageAnswerTimeoutMs?: number;
   /** Batch length in minutes; defaults to ROUGHDRAFT_TAB_BATCH_MINUTES, then 120. */
   tabBatchMinutes?: number;
 }
@@ -536,6 +549,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   );
   const tickStore = TickStore.forStateDir(stateDir);
   const tabPages = new TabPageStore(stateDir);
+  const pageRounds = new PageRoundStore(stateDir, {
+    answerTimeoutMs:
+      options.pageAnswerTimeoutMs ?? resolvePageAnswerTimeoutMs(),
+  });
   const remoteSessions = new Map<string, RemoteSession>();
 
   const publicOrigin = `http://${ROUGHDRAFT_PUBLIC_HOST}:${port}`;
@@ -962,7 +979,56 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     res.json(markdownPageFromFile(target.relativePath, target.absolutePath));
   });
 
+  /** An HTML page's round, in the shape of a markdown watch. */
+  async function watchPageRound(
+    pagePath: string,
+    req: Request,
+    res: Response,
+  ): Promise<void> {
+    const body = req.body as {
+      fromNow?: unknown;
+      afterSequence?: unknown;
+      timeoutSeconds?: unknown;
+    };
+    const gone = new AbortController();
+    res.on("close", () => gone.abort());
+    const { end, sequence } = await pageRounds.wait({
+      path: pagePath,
+      afterSequence:
+        body.fromNow !== false
+          ? undefined
+          : typeof body.afterSequence === "number"
+            ? body.afterSequence
+            : 0,
+      timeoutMs:
+        typeof body.timeoutSeconds === "number"
+          ? body.timeoutSeconds * 1000
+          : undefined,
+      signal: gone.signal,
+    });
+    if (gone.signal.aborted) return;
+    res.json({
+      events: end ? [{ type: "page.finished", ...end }] : [],
+      timedOut: end === null,
+      nextSequence: sequence + 1,
+      instanceId,
+    });
+  }
+
   app.post("/api/review-events/watch", async (req, res) => {
+    if (
+      typeof req.body?.path === "string" &&
+      typeof req.body.projectPath === "string" &&
+      tabDocumentKind(req.body.path) === "html"
+    ) {
+      await watchPageRound(
+        path.resolve(req.body.projectPath, req.body.path),
+        req,
+        res,
+      );
+      return;
+    }
+
     const target = markdownPathFromRequest(req, res);
     if (!target) return;
 
@@ -1784,7 +1850,112 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
             : [];
         })
       : [];
-    res.json(tabWindows.poll(windowId, tabs));
+    const pages = tabs.flatMap((tab) => {
+      const round =
+        tabDocumentKind(tab.path) === "html" ? pageRounds.get(tab.path) : null;
+      return round ? [[tab.path, round] as const] : [];
+    });
+    res.json({
+      ...tabWindows.poll(windowId, tabs),
+      ...(pages.length > 0
+        ? {
+            pages: Object.fromEntries(pages),
+            pageAnswerTimeoutMs: pageRounds.answerTimeoutMs,
+          }
+        : {}),
+    });
+  });
+
+  // --- Rounds of HTML pages ---
+
+  function readPagePath(req: Request, res: Response): string | null {
+    const value = req.method === "GET" ? req.query.path : req.body?.path;
+    if (
+      typeof value === "string" &&
+      path.isAbsolute(value) &&
+      tabDocumentKind(value) === "html"
+    ) {
+      return value;
+    }
+    res.status(400).json({ error: "path must be an absolute .html path" });
+    return null;
+  }
+
+  app.get("/api/page-round", (req, res) => {
+    const pagePath = readPagePath(req, res);
+    if (pagePath) res.json({ page: pageRounds.get(pagePath) });
+  });
+
+  // What the reviewer did in the tab window. It cannot say "saved".
+  app.post("/api/page-round/event", (req, res) => {
+    const pagePath = readPagePath(req, res);
+    if (!pagePath) return;
+    const { round, type, reason } = req.body as Record<string, unknown>;
+    if (
+      typeof round !== "number" ||
+      (type !== "finish" &&
+        type !== "working" &&
+        type !== "finish-failed" &&
+        type !== "dismissed")
+    ) {
+      res.status(400).json({ error: "round and a known type are required" });
+      return;
+    }
+    const event: PageRoundEvent =
+      type === "finish-failed"
+        ? { type, reason: typeof reason === "string" ? reason : null }
+        : { type };
+    const change = pageRounds.apply(pagePath, round, event);
+    res
+      .status(change.ok ? 200 : 409)
+      .json(change.ok ? { page: change.view } : { error: change.error });
+  });
+
+  // Only the page's own server knows whether the answer was stored, and it
+  // reports through the CLI. No browser page may call this, Roughdraft's own
+  // included, so nothing that runs in a page can claim a save.
+  app.post("/api/page-round/result", (req, res) => {
+    if (isBrowserRequest(req)) {
+      res.status(403).json({
+        error: "A result comes from the page's server, not a browser",
+      });
+      return;
+    }
+    const pagePath = readPagePath(req, res);
+    if (!pagePath) return;
+    const { state, line, answerFile, keepOpen } = req.body as Record<
+      string,
+      unknown
+    >;
+    if (!isPageResultState(state)) {
+      res
+        .status(400)
+        .json({ error: "state must be saved, partly-saved or not-saved" });
+      return;
+    }
+    const change = pageRounds.report(pagePath, {
+      state,
+      line: typeof line === "string" ? line : null,
+      answerFile: typeof answerFile === "string" ? answerFile : null,
+      keepOpen: keepOpen === true,
+    });
+    res
+      .status(change.ok ? 200 : 409)
+      .json(change.ok ? { page: change.view } : { error: change.error });
+  });
+
+  app.post("/api/page-check", async (req, res) => {
+    const pagePath = readPagePath(req, res);
+    if (!pagePath) return;
+    const backend = tabPages.backendFor(pagePath);
+    res.json({
+      problem: backend
+        ? await describePageServerProblem(
+            backend,
+            req.get("origin") ?? publicOrigin,
+          )
+        : null,
+    });
   });
 
   // Titles and blocking marks for the tab window's document list.
@@ -1805,6 +1976,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
           "ledger.json",
         ),
         (documentPath) => tabPages.backendFor(documentPath),
+        (documentPath) => pageRounds.get(documentPath)?.round ?? null,
       ),
     });
   });
@@ -1841,6 +2013,8 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       windowId?: unknown;
       orcaTarget?: unknown;
       open?: unknown;
+      noFocus?: unknown;
+      newRound?: unknown;
     };
     const tabs = Array.isArray(body.tabs)
       ? body.tabs.flatMap((tab) => {
@@ -1894,6 +2068,30 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     for (const [tabPath, backend] of backends) {
       tabPages.setBackend(tabPath, backend);
     }
+    // A page with a server of its own is a review with rounds. Its round is
+    // open from here on, also while the page waits in the queue.
+    const hostedPages = await Promise.all(
+      tabs.flatMap(({ path: tabPath }) => {
+        const backend =
+          tabDocumentKind(tabPath) === "html"
+            ? tabPages.backendFor(tabPath)
+            : null;
+        if (!backend) return [];
+        const { round, state, line, viewOnly, sequence } = pageRounds.open(
+          tabPath,
+          { newRound: body.newRound === true },
+        );
+        return [
+          describePageServerProblem(backend, publicOrigin).then(
+            (problem) =>
+              [
+                tabPath,
+                { round, state, line, viewOnly, sequence, problem },
+              ] as const,
+          ),
+        ];
+      }),
+    ).then((entries) => new Map(entries));
 
     const orcaTarget = readOrcaTarget(body.orcaTarget);
     // Why: a caller in an Orca worktree only sees the tabs of that worktree.
@@ -1913,13 +2111,14 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       tabs,
       now: body.now === true,
       windowId: readWindowId(body),
+      noFocus: body.noFocus === true,
       orcaTarget,
       ...(visibleWindows
         ? { reusableWindowIds: [...visibleWindows.keys()] }
         : {}),
     });
     // A reused window may sit behind another tab of the worktree.
-    if (orcaTarget && visibleWindows) {
+    if (orcaTarget && visibleWindows && body.noFocus !== true) {
       const pages = new Set(
         response.results.flatMap((result) => {
           const page =
@@ -1953,7 +2152,11 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     }
     const results = response.results.map((result) =>
       tabDocumentKind(result.path) === "html"
-        ? { ...result, hasBackend: tabPages.backendFor(result.path) !== null }
+        ? {
+            ...result,
+            hasBackend: tabPages.backendFor(result.path) !== null,
+            ...hostedPages.get(result.path),
+          }
         : result,
     );
     res.json({
