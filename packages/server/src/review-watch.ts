@@ -150,9 +150,12 @@ export async function waitForReviewEvents(
       deadline === null
         ? Number.POSITIVE_INFINITY
         : Math.max(0, (deadline - now()) / 1000);
-    const pollSeconds = reprime
-      ? 0
-      : Math.min(MAX_REVIEW_POLL_SECONDS, remainingSeconds);
+    // The first poll of a durable record only reads where it stands, so that
+    // a restart during the wait cannot hide what changed meanwhile.
+    const pollSeconds =
+      reprime || (options.durableSequence && fromNow)
+        ? 0
+        : Math.min(MAX_REVIEW_POLL_SECONDS, remainingSeconds);
     const body = {
       ...options.target,
       timeoutSeconds: pollSeconds,

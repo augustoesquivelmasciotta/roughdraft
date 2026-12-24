@@ -64,6 +64,44 @@ function scriptedServer(
 }
 
 describe("waitForReviewEvents", () => {
+  it("does not lose what a durable record gained while the server was away", async () => {
+    // A page's round: a poll "from now" sees only what changes after it.
+    let sequence = 3;
+    let calls = 0;
+    let clock = 0;
+    const payload = await waitForReviewEvents({
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body));
+        const after = body.fromNow ? sequence : body.afterSequence;
+        calls += 1;
+        if (calls > 5) throw new Error("The result was missed");
+        if (Number(body.timeoutSeconds) > 0 && sequence === 3) {
+          // The server restarts, and the result is recorded before this
+          // wait is back.
+          sequence = 4;
+          throw connectionReset();
+        }
+        clock += Number(body.timeoutSeconds) * 1000;
+        const events = sequence > after ? [{ sequence }] : [];
+        return jsonResponse({
+          events,
+          timedOut: events.length === 0,
+          nextSequence: sequence + 1,
+        });
+      },
+      serverUrl: "http://localhost:7480",
+      target,
+      durableSequence: true,
+      timeoutSeconds: 600,
+      now: () => clock,
+      sleep: async (milliseconds) => {
+        clock += milliseconds;
+      },
+    });
+
+    expect(payload.events).toEqual([{ sequence: 4 }]);
+  });
+
   it("keeps waiting across a dropped connection and resumes from the last sequence", async () => {
     const server = scriptedServer([
       { timedOut: true, nextSequence: 4 },
