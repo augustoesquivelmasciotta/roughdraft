@@ -49,6 +49,7 @@ describe("HTML pages as tabs", () => {
       "http://127.0.0.1:7373/",
       "http://localhost:7373/",
       "http://example.com:8000/",
+      "http://127.evil.example:8000/",
       "https://127.0.0.1:8000/",
       "file:///tmp/a.html",
       "not a url",
