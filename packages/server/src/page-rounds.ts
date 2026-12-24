@@ -62,7 +62,7 @@ interface PageRecord {
   viewOnly: boolean;
   /** Last sign of life while saving: the finish, or the page's `working`. */
   activityAt: string | null;
-  /** The reviewer closed the tab while the answer was on its way. */
+  /** The reviewer closed the tab after sending, before any result came. */
   closedWhileSaving: boolean;
   /** `not-saved` only because nothing was heard. */
   noAnswer: boolean;
@@ -231,7 +231,11 @@ export class PageRoundStore {
     // `settle` records the dismissal when none comes.
     return state === "saving"
       ? this.accept({ ...record, closedWhileSaving: true })
-      : this.accept(moveTo(record, "dismissed", { at }));
+      : this.accept({
+          ...moveTo(record, "dismissed", { at }),
+          // The answer was sent, only its result is late: it still counts.
+          closedWhileSaving: record.noAnswer || record.closedWhileSaving,
+        });
   }
 
   /** What the page's own server says became of the answer. */
@@ -266,6 +270,19 @@ export class PageRoundStore {
         ok: false,
         error: `Round ${round} was closed without finishing`,
       };
+    }
+    if (record.closedWhileSaving && result.state === "not-saved") {
+      // Nothing was stored and no tab is left to try again in: the reviewer
+      // left without finishing, and whoever waits has to know.
+      return state === "dismissed"
+        ? { ok: true, view: view(record) }
+        : this.accept({
+            ...moveTo(record, "dismissed", {
+              at: new Date(this.now()).toISOString(),
+              line: cleanLine(result.line),
+            }),
+            closedWhileSaving: true,
+          });
     }
     return this.accept({
       ...moveTo(record, result.state, {

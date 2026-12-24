@@ -120,6 +120,17 @@ describe("the record of an HTML page's rounds", () => {
     expect(store.get(page)?.state).toBe("saved");
   });
 
+  it("still takes the result of a finished page that was closed after the wait gave up", () => {
+    store.open(page);
+    finish();
+    now += 30_000;
+    expect(store.get(page)?.state).toBe("not-saved");
+    expectOk(store.apply(page, 1, { type: "dismissed" }));
+
+    expectOk(store.report(page, { state: "saved", line: "3 tasks" }));
+    expect(store.get(page)).toMatchObject({ state: "saved", line: "3 tasks" });
+  });
+
   it("returns to the button after a failed send, with the reason", () => {
     store.open(page);
     finish();
@@ -175,6 +186,21 @@ describe("the record of an HTML page's rounds", () => {
       const { sequence } = await wait();
       store.apply(page, 1, { type: "dismissed" });
       expect((await wait(sequence)).end).toMatchObject({ state: "dismissed" });
+    });
+
+    it("ends once when the save fails after the reviewer closed the tab", async () => {
+      const { sequence } = store.open(page);
+      finish();
+      store.apply(page, 1, { type: "dismissed" });
+      expectOk(store.report(page, { state: "not-saved", line: "disk full" }));
+      const { end } = await wait(sequence);
+      expect(end).toMatchObject({ state: "dismissed", line: "disk full" });
+
+      // The page's server may try again: the same news does not end a wait.
+      expectOk(store.report(page, { state: "not-saved", line: "disk full" }));
+      expect((await wait(end?.sequence)).end).toBeNull();
+      expectOk(store.report(page, { state: "saved" }));
+      expect((await wait(end?.sequence)).end?.state).toBe("saved");
     });
 
     it("does not end on a failed save", async () => {
