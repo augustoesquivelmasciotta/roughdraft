@@ -1,5 +1,72 @@
 {
-  "state": "working",
-  "summary": "started",
-  "updated_at": "2026-12-24T02:45:50Z"
+  "state": "done",
+  "summary": "HTML pages with their own server are now reviewed in Roughdraft like markdown: same button, open, watch, result and unanswered, rounds kept on disk, and finished tabs close after 3 s. The API refuses other origins and linked local HTML runs sandboxed. pnpm check passes; one browser test that already failed on origin/main still fails.",
+  "checks": [
+    {
+      "command": "pnpm check",
+      "result": "exit 0. Lint, selectors, typecheck/build and packaging pass; tests: rfm 65 passed, app 691 passed, server 551 passed"
+    },
+    {
+      "command": "npx playwright test --config .claude/pw.config.mts --trace off --workers=4 (all e2e tests, the @smoke ones included; local uncommitted config that points at the installed Chromium)",
+      "result": "exit 1. 126 passed, 1 skipped, 1 failed: stale-write.spec.ts:244 'keeps explanatory conflict choices visible while scrolled in a long document', which failed the same way before any change"
+    },
+    {
+      "command": "playwright page-review.spec.ts (built app, real CLI, fake page server)",
+      "result": "9 passed: saved and closed, partly-saved, not-saved, no answer in time, dismissed, view-only and new round, forged from another origin, server down, framing refused"
+    },
+    {
+      "command": "demo page server from .cloud/report.md with the built CLI: open, unanswered, press, watch --replay, stop",
+      "result": "worked; watch returned partly-saved"
+    },
+    {
+      "command": "pnpm test:smoke and pnpm test:e2e with the committed config",
+      "result": "could not run: the pinned Playwright does not find its browser on this machine. The same tests ran with the config above"
+    },
+    {
+      "command": "macOS, Orca and the real page servers",
+      "result": "not tested, not available here"
+    }
+  ],
+  "files": [
+    ".cloud/report.md",
+    ".cloud/status.json",
+    "README.md",
+    "docs/adr/0001-single-local-markdown-file.md",
+    "docs/adr/0004-cli-server-state-model.md",
+    "docs/spec/ui-state-screenshot-guide.md",
+    "packages/app/e2e/helpers.ts",
+    "packages/app/e2e/link-split.spec.ts",
+    "packages/app/e2e/page-review.spec.ts",
+    "packages/app/e2e/page-server.ts",
+    "packages/app/e2e/run-cli.ts",
+    "packages/app/src/DocumentWorkspace.tsx",
+    "packages/app/src/HtmlTab.tsx",
+    "packages/app/src/LinkSplitView.tsx",
+    "packages/app/src/TabWindow.tsx",
+    "packages/app/src/page-protocol.ts",
+    "packages/app/src/page-round.ts",
+    "packages/app/src/review-finish.ts",
+    "packages/app/src/tab-frame.ts",
+    "packages/app/src/tab-window-client.ts",
+    "packages/app/test/html-tab.test.tsx",
+    "packages/app/test/tab-window.test.tsx",
+    "packages/app/test/view-toggle-bugs.test.tsx",
+    "packages/server/src/cli.test.ts",
+    "packages/server/src/cli.ts",
+    "packages/server/src/index.ts",
+    "packages/server/src/mcp.test.ts",
+    "packages/server/src/mcp.ts",
+    "packages/server/src/orca.ts",
+    "packages/server/src/page-check.ts",
+    "packages/server/src/page-rounds.test.ts",
+    "packages/server/src/page-rounds.ts",
+    "packages/server/src/request-guard.test.ts",
+    "packages/server/src/request-guard.ts",
+    "packages/server/src/review-watch.ts",
+    "packages/server/src/tab-metadata.ts",
+    "packages/server/src/tab-pages.test.ts",
+    "packages/server/src/tab-windows.ts",
+    "packages/server/src/unanswered.ts"
+  ],
+  "updated_at": "2026-12-24T03:14:52Z"
 }
