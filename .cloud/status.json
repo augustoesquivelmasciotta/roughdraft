@@ -1,5 +1,33 @@
 {
-  "state": "working",
-  "summary": "Seven proven bugs fixed; full suites running",
-  "updated_at": "2026-12-24T03:55:47Z"
+  "state": "done",
+  "summary": "Eight proven bugs in the hosted review pages branch, each fixed with a test. I would land the branch with these fixes. Unproven points and limits are in .cloud/report.md.",
+  "checks": [
+    "pnpm check: exit 0, 1318 unit tests passed (65 + 696 + 557)",
+    "page-review.spec.ts: 10 of 10 passed",
+    "full e2e suite in two shards: 127 passed, 1 skipped, 1 failed (stale-write.spec.ts:244)",
+    "stale-write.spec.ts:244 on origin/main: fails there too, same error",
+    "built CLI, server killed and restarted during watch (reconnect setting on): timed out before the fix, returns saved after it",
+    "built server with Host 127.evil.example: 200 before, 403 after"
+  ],
+  "files": [
+    ".cloud/report.md",
+    ".cloud/status.json",
+    "packages/app/e2e/page-review.spec.ts",
+    "packages/app/src/HtmlTab.tsx",
+    "packages/app/src/TabWindow.tsx",
+    "packages/app/src/tab-window-client.ts",
+    "packages/app/test/html-tab.test.tsx",
+    "packages/app/test/tab-window.test.tsx",
+    "packages/server/src/index.ts",
+    "packages/server/src/network.test.ts",
+    "packages/server/src/network.ts",
+    "packages/server/src/page-rounds.test.ts",
+    "packages/server/src/page-rounds.ts",
+    "packages/server/src/request-guard.test.ts",
+    "packages/server/src/review-watch.test.ts",
+    "packages/server/src/review-watch.ts",
+    "packages/server/src/tab-pages.test.ts",
+    "packages/server/src/tab-windows.ts"
+  ],
+  "updated_at": "2026-12-24T04:00:59Z"
 }
