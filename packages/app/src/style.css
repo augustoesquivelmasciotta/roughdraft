@@ -307,6 +307,11 @@
     @apply my-4;
   }
 
+  /* A wide table in a preview scrolls by itself, as .tableWrapper does. */
+  .tiptap .rd-raw-block:has(table) {
+    @apply overflow-x-auto;
+  }
+
   .tiptap .rd-raw-block--hidden {
     display: none;
   }
@@ -802,6 +807,25 @@
 
   .tiptap th {
     @apply bg-slate-50 dark:bg-slate-800 font-semibold text-slate-900 dark:text-slate-100;
+  }
+
+  /*
+   * A header stays on one line. No column has a set width, so the browser lays
+   * the table out automatically and a column is never narrower than its header:
+   * the room comes from the columns of long text. When the headers cannot all
+   * fit, the table scrolls sideways inside .tableWrapper. `pre` rather than
+   * `nowrap`, which would collapse spaces while typing.
+   */
+  .tiptap th {
+    white-space: pre;
+  }
+
+  /*
+   * Every column was resized by hand, so Tiptap gives the table itself a width
+   * and the layout is fixed: the chosen widths win and headers wrap.
+   */
+  .tiptap table[style^="width"] th {
+    white-space: break-spaces;
   }
 
   .tiptap td > *,
