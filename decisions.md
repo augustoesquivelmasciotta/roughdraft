@@ -91,3 +91,7 @@
 ### 2026-12-20: e2e stays off the user's screen and Orca
 - Decision: Playwright headless unless `ROUGHDRAFT_E2E_HEADED=1`; test servers run with no open and `ROUGHDRAFT_ORCA=0`.
 - Source: `b6be073`, `AGENTS.md`
+
+### 2026-12-30: full suites and browser runs take turns with the rest of the Mac
+- Decision: `test`, `test:coverage`, `test:e2e` and `test:smoke` run through `scripts/queued.sh`, the Mac's queue (one heavy job at a time, 4 workers, limits doubled for the low priority). In CI it only runs the command.
+- Reason: the user's canon, `~/.claude/rules/one-heavy-job.md`.

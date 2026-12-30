@@ -13,11 +13,15 @@ if (headed) {
   );
 }
 
+// Inside the Mac's queue for heavy commands a run has low priority, so its limits grow by the queue's own factor.
+const slow = Number(process.env.HEAVY_TIME_FACTOR) || 1;
+
 export default defineConfig({
   testDir: "./e2e",
-  timeout: 30_000,
+  timeout: 30_000 * slow,
+  workers: Number(process.env.HEAVY_JOBS) || undefined,
   expect: {
-    timeout: 7_500,
+    timeout: 7_500 * slow,
   },
   fullyParallel: true,
   reporter: process.env.CI ? "github" : "list",
