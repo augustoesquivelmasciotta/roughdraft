@@ -72,6 +72,7 @@ const KNOWN_COMMANDS = [
   "unanswered",
   "tabs",
   "changes",
+  "seen",
   "mode",
   "mcp",
   "doctor",
@@ -1061,6 +1062,9 @@ function printHelp(log: (message: string) => void) {
     "  tabs               List the window's tabs and queue; add, focus, close, release",
   );
   log("  changes <path>     List what changed in a document since a baseline");
+  log(
+    "  seen <path>        Show what the user last saw of a document, or mark it",
+  );
   log("  mode <path> [<m>]  Show or set a document's editing mode");
   log("  reply <path>       Reply to a comment in a document");
   log(
@@ -1169,7 +1173,7 @@ function printCommandHelp(
       "  --label <text>       Name this session; the document header shows who opened it",
     );
     log(
-      "  --since <x>          Color what changed since x: last-review (default), a file, or a git ref",
+      "  --since <x>          Color what changed since x: last-review, a file, or a git ref (default: since the last load the user saw)",
     );
     log("  --timeout <seconds>  Maximum watch time; omitted means no timeout");
     log("  --replay             Allow watch to return retained older events");
@@ -1415,24 +1419,58 @@ function printCommandHelp(
     log("  roughdraft changes <path> [--since <x>] [--json]");
     log("");
     log(
-      "Lists what is new, changed or removed in a document since a baseline: the",
+      "Lists what is new, changed or removed in a document since a baseline. With",
     );
     log(
-      "same comparison the page colors. Review marks and comments are not content.",
+      "no --since, the same comparison the page colors: the document as the user",
     );
+    log(
+      "last saw it on the page, or, once they have seen the current text, what",
+    );
+    log(
+      "that load colored. Running this never counts as seeing it. Review marks",
+    );
+    log("and comments are not content.");
     log("");
     log("Flags:");
     log(
-      "  --since <x>          last-review (default: the document at the last",
+      "  --since <x>          last-review (the document at the last Done Reviewing,",
     );
     log(
-      "                       Done Reviewing, or at first open), a file path, or a git ref",
+      "                       or at first open), last-seen (as the user last saw it),",
     );
+    log("                       a file path, or a git ref");
     log("  --json               Print the diff plus {source, label}");
     log("");
     log(
       "Exit 0 with the changes listed (or none), 1 when there is no baseline.",
     );
+    return;
+  }
+
+  if (command === "seen") {
+    log("Usage:");
+    log("  roughdraft seen <path> [--mark] [--json]");
+    log("");
+    log(
+      "When the user last saw the document on the page, and how many changes",
+    );
+    log("they have not seen. The page colors what changed since then: a load");
+    log("counts once it was in view for a moment, never a background tab, an");
+    log("automated browser or a CLI read.");
+    log("");
+    log("Flags:");
+    log(
+      "  --mark               Mark the document as it is now as seen, so the next",
+    );
+    log(
+      "                       load colors nothing (a page already open keeps its",
+    );
+    log("                       colors until it reloads)");
+    log(
+      "  --json               Print {documentPath, seenAt, unseen, content}, where",
+    );
+    log("                       content is the text last seen");
     return;
   }
 
@@ -3865,7 +3903,9 @@ async function runChanges(
   const url = new URL("/api/document-baseline", baseUrl);
   url.searchParams.set("projectPath", projectDir);
   url.searchParams.set("path", path.basename(absolutePath));
-  url.searchParams.set("since", options.since?.trim() || "last-review");
+  // Without it the server answers with what the page colors.
+  const since = options.since?.trim();
+  if (since) url.searchParams.set("since", since);
 
   let baseline: { source: string; label: string; content: string } | null =
     null;
@@ -3882,7 +3922,7 @@ async function runChanges(
       }>;
       if (typeof payload.content === "string") {
         baseline = {
-          source: String(payload.source ?? "last-review"),
+          source: String(payload.source ?? "last-seen"),
           label: String(payload.label ?? ""),
           content: payload.content,
         };
@@ -3940,6 +3980,93 @@ async function runChanges(
       deps.log(`    was: ${change.oldText}`);
       deps.log(`    now: ${change.newText}`);
     }
+  }
+  return 0;
+}
+
+const SEEN_USAGE = "Usage: roughdraft seen <path> [--mark] [--json]";
+
+/** `roughdraft seen <path> [--mark]`: the document as the user last saw it. */
+async function runSeen(
+  deps: CliDependencies,
+  args: string[],
+  globalJson: boolean,
+): Promise<number> {
+  const mark = args.includes("--mark");
+  let options: ParsedCommandOptions;
+  try {
+    options = parseCommandOptions(
+      args.filter((arg) => arg !== "--mark"),
+      {},
+    );
+  } catch (error) {
+    deps.error(error instanceof Error ? error.message : "Invalid usage.");
+    return USAGE_ERROR;
+  }
+  if (options.help) {
+    printCommandHelp("seen", deps.log);
+    return 0;
+  }
+  if (options.positionals.length !== 1) {
+    deps.error(SEEN_USAGE);
+    return USAGE_ERROR;
+  }
+  const json = globalJson || options.json;
+  deps = applyCliEnvOverrides(deps, options);
+
+  const absolutePath = path.resolve(deps.cwd, options.positionals[0] ?? "");
+  if (!isMarkdownPath(absolutePath)) {
+    deps.error(`Roughdraft can only read .md files: ${absolutePath}`);
+    return 1;
+  }
+  if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+    deps.error(`Markdown file not found: ${absolutePath}`);
+    return 1;
+  }
+
+  const projectDir = path.dirname(absolutePath);
+  const ensured = await resolveServerForDocument(deps, {
+    projectDir,
+    documentPath: absolutePath,
+  });
+  const url = new URL(
+    "/api/document-seen",
+    buildPublicBaseUrl(ensured.server.port),
+  );
+  url.searchParams.set("projectPath", projectDir);
+  url.searchParams.set("path", path.basename(absolutePath));
+
+  const response = await deps.fetchImpl(url, {
+    ...(mark ? { method: "PUT" } : {}),
+    signal: AbortSignal.timeout(TABS_API_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    deps.error(
+      `The server answered ${response.status}. An older server may still be running: \`roughdraft stop\`, then try again.`,
+    );
+    return 1;
+  }
+  const seen = (await response.json()) as { content: string; seenAt: string };
+  const unseen = diffRoughdraftDocuments(
+    seen.content,
+    fs.readFileSync(absolutePath, "utf-8"),
+  ).summary.total;
+
+  if (json) {
+    emitJson(deps.log, {
+      documentPath: absolutePath,
+      seenAt: seen.seenAt,
+      unseen,
+      content: seen.content,
+    });
+  } else {
+    deps.log(
+      `${mark ? "Marked as seen" : "Last seen"}: ${seen.seenAt}. ${
+        unseen === 0
+          ? "Nothing new since."
+          : `${unseen} change${unseen === 1 ? "" : "s"} not seen yet.`
+      }`,
+    );
   }
   return 0;
 }
@@ -5240,6 +5367,10 @@ export async function runCli(
 
     if (command === "changes") {
       return runChanges(deps, rest, parsed.global.json);
+    }
+
+    if (command === "seen") {
+      return runSeen(deps, rest, parsed.global.json);
     }
 
     if (command === "mode") {

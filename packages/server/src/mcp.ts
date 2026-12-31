@@ -101,7 +101,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_get_changes",
     description:
-      "What is new, changed or removed in a Markdown file since a baseline, the same comparison the page colors (the CLI's `roughdraft changes`). `since` is `last-review` (default: the document at the last Done Reviewing, or at first open), a file path, or a git ref. Returns {changes, summary, source, label}; each change has kind, line, oldText, newText. Review marks and comments are not content. Fails when there is no baseline.",
+      "What is new, changed or removed in a Markdown file since a baseline, the same comparison the page colors (the CLI's `roughdraft changes`). Without `since`, against the document as the user last saw it on the page (reading it here does not count as seen); once they have seen the current text, what that load colored. `since` can be `last-review` (the document at the last Done Reviewing, or at first open), a file path, or a git ref. Returns {changes, summary, source, label}; each change has kind, line, oldText, newText. Review marks and comments are not content. Fails when there is no baseline.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -462,7 +462,7 @@ export async function callTool(
     const url = new URL("/api/document-baseline", server.url);
     url.searchParams.set("projectPath", path.dirname(documentPath));
     url.searchParams.set("path", path.basename(documentPath));
-    url.searchParams.set("since", since || "last-review");
+    if (since) url.searchParams.set("since", since);
     const response = await fetchImpl(url, {
       signal: AbortSignal.timeout(30_000),
     });

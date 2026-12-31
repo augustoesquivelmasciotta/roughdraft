@@ -33,16 +33,22 @@ function Harness({
   editor,
   backend,
   since,
+  seenBaseline,
+  onShown,
 }: {
   editor: Editor;
   backend: StorageBackend;
   since: string | null;
+  seenBaseline: DocumentBaseline | null;
+  onShown: () => void;
 }) {
   const highlight = useChangeHighlight({
     editor,
     backend,
     path: "/docs/a.md",
     since,
+    seenBaseline,
+    onShown,
   });
   return (
     <ChangeHighlightControls
@@ -60,13 +66,20 @@ describe("Changes toolbar controls", () => {
   let editor: Editor;
   let getDocumentBaseline: ReturnType<typeof vi.fn>;
   let baseline: DocumentBaseline | null;
+  let onShown: ReturnType<typeof vi.fn<() => void>>;
 
-  const backend = () => ({ getDocumentBaseline }) as unknown as StorageBackend;
+  let sharedBackend: StorageBackend;
 
   const renderControls = async (since: string | null = null) => {
     await act(async () => {
       root.render(
-        <Harness editor={editor} backend={backend()} since={since} />,
+        <Harness
+          editor={editor}
+          backend={sharedBackend}
+          since={since}
+          seenBaseline={since ? null : baseline}
+          onShown={onShown}
+        />,
       );
       await Promise.resolve();
     });
@@ -85,6 +98,8 @@ describe("Changes toolbar controls", () => {
       content: baselineMarkdown,
     };
     getDocumentBaseline = vi.fn(async () => baseline);
+    sharedBackend = { getDocumentBaseline } as unknown as StorageBackend;
+    onShown = vi.fn<() => void>();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -119,9 +134,22 @@ describe("Changes toolbar controls", () => {
     expect(blocks()).toHaveLength(2);
   });
 
-  it("asks for the last review when there is no since", async () => {
+  it("colors against what was last seen when there is no since, and says so", async () => {
     await renderControls(null);
-    expect(getDocumentBaseline).toHaveBeenCalledWith("/docs/a.md", null);
+    expect(getDocumentBaseline).not.toHaveBeenCalled();
+    expect(blocks()).toHaveLength(2);
+    expect(onShown).toHaveBeenCalled();
+  });
+
+  it("keeps the place among the changes when a save moves the baseline", async () => {
+    await renderControls();
+    await click(byTestId(container, "change-highlight-next"));
+    await click(byTestId(container, "change-highlight-next"));
+    baseline = { ...(baseline as DocumentBaseline) };
+    await renderControls();
+    expect(byTestId(container, "change-highlight-count")?.textContent).toBe(
+      "2 of 3 changes",
+    );
   });
 
   it("hides and shows the colors with the Changes toggle", async () => {
@@ -170,6 +198,7 @@ describe("Changes toolbar controls", () => {
 
     expect(byTestId(container, "change-highlight-controls")).toBeNull();
     expect(blocks()).toHaveLength(0);
+    expect(onShown).not.toHaveBeenCalled();
   });
 
   it("shows nothing extra when the baseline equals the document", async () => {
@@ -206,11 +235,13 @@ describe("ApiBackend.getDocumentBaseline", () => {
     } as ConstructorParameters<typeof ApiBackend>[0]);
   }
 
-  it("asks for the last review by default and for a ref or file when given", async () => {
+  it("asks for the baseline it is given", async () => {
     const payload = { source: "git", label: "HEAD~1", content: "old" };
     const api = backendReplying(() => new Response(JSON.stringify(payload)));
 
-    expect(await api.getDocumentBaseline("a.md")).toEqual(payload);
+    expect(await api.getDocumentBaseline("a.md", "last-review")).toEqual(
+      payload,
+    );
     await api.getDocumentBaseline("a.md", "HEAD~1");
 
     const first = new URL(requested[0] ?? "", "http://x");
@@ -223,6 +254,6 @@ describe("ApiBackend.getDocumentBaseline", () => {
 
   it("resolves null on 404", async () => {
     const api = backendReplying(() => new Response("{}", { status: 404 }));
-    expect(await api.getDocumentBaseline("a.md")).toBeNull();
+    expect(await api.getDocumentBaseline("a.md", "HEAD~1")).toBeNull();
   });
 });

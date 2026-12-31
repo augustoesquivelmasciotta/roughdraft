@@ -10,6 +10,11 @@ import {
 } from "@roughdraft/rfm";
 import express, { type Express, type Request, type Response } from "express";
 import { resolveDocumentBaseline } from "./document-baseline.js";
+import {
+  DocumentSeenStore,
+  pageBaseline,
+  readSeenUpdate,
+} from "./document-seen.js";
 import { DocumentModeStore, isDocumentMode } from "./document-mode.js";
 import { checkLinkFrame, isFramableUrl } from "./link-frame.js";
 import {
@@ -530,6 +535,16 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
   const reviewRounds = new ReviewRoundStore(
     path.join(stateDir, "review-rounds"),
   );
+  const seenDocuments = new DocumentSeenStore(
+    path.join(stateDir, "document-seen"),
+  );
+  // A document never seen on the page starts from its review round: its first
+  // open, or, for one opened before this was kept, its last Done Reviewing.
+  const ensureSeen = (documentPath: string, currentContent: string) =>
+    seenDocuments.ensure(
+      documentPath,
+      reviewRounds.ensure(documentPath, currentContent),
+    );
   const documentModes = new DocumentModeStore(
     path.join(stateDir, "document-modes"),
   );
@@ -725,7 +740,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     const page = markdownPageFromFile(relativePath, absolutePath);
     // Opening the document starts its review round, unless one is running.
-    reviewRounds.ensure(absolutePath, page.content);
+    ensureSeen(absolutePath, page.content);
     res.json(page);
   });
 
@@ -860,6 +875,12 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       });
 
       reviewRounds.reset(target.absolutePath, persistedMarkdown);
+      // A clean round. The page says what it was showing: a change on disk it
+      // had not loaded is still new on the next load.
+      seenDocuments.mark(
+        target.absolutePath,
+        readSeenUpdate(req.body?.seen)?.content ?? persistedMarkdown,
+      );
       writeReviewStatus(target.absolutePath, reviewSuccessStatus(result.event));
       res.status(201).json(result);
     } catch (error) {
@@ -911,7 +932,17 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     const since =
       typeof req.query.since === "string" ? req.query.since.trim() : "";
-    if (!since || since === "last-review") {
+    if (!since || since === "last-seen") {
+      const current = fs.readFileSync(target.absolutePath, "utf-8");
+      const seen = ensureSeen(target.absolutePath, current);
+      res.json({
+        source: "last-seen",
+        label: `last seen (${seen.seenAt})`,
+        content: since ? seen.content : pageBaseline(seen, current),
+      });
+      return;
+    }
+    if (since === "last-review") {
       const current = fs.readFileSync(target.absolutePath, "utf-8");
       const snapshot = reviewRounds.ensure(target.absolutePath, current);
       res.json({
@@ -934,6 +965,32 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     res.json(resolved.baseline);
   });
 
+  app.get("/api/document-seen", (req, res) => {
+    const target = markdownPathFromRequest(req, res);
+    if (!target) return;
+
+    res.json(
+      ensureSeen(
+        target.absolutePath,
+        fs.readFileSync(target.absolutePath, "utf-8"),
+      ),
+    );
+  });
+
+  // The page confirms a load that was in view with the text it shows (`seen`);
+  // without it, what is on disk now is marked as seen.
+  app.put("/api/document-seen", (req, res) => {
+    const target = markdownPathFromRequest(req, res);
+    if (!target) return;
+
+    const update = readSeenUpdate(req.body?.seen) ?? {
+      content: fs.readFileSync(target.absolutePath, "utf-8"),
+    };
+    res.json(
+      seenDocuments.mark(target.absolutePath, update.content, update.colored),
+    );
+  });
+
   app.post("/api/review-round/restore", (req, res) => {
     const target = markdownPathFromRequest(req, res);
     if (!target) return;
@@ -948,6 +1005,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       // The same write as a normal save, so watchers and the live view update.
       fs.writeFileSync(target.absolutePath, snapshot.content);
       recordDocumentSave(target.absolutePath);
+      // The reader discarded it from the page, so the result is not news.
+      if (req.body?.seen === true) {
+        seenDocuments.mark(target.absolutePath, snapshot.content);
+      }
     } catch (error) {
       res.status(500).json({
         error: `Could not restore the document: ${error instanceof Error ? error.message : String(error)}`,
@@ -1070,6 +1131,10 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
 
     fs.writeFileSync(absolutePath, content);
     recordDocumentSave(absolutePath);
+    // The reader's own edits travel with the text they were typed on, so the
+    // next load does not show them as new.
+    const seen = readSeenUpdate(req.body.seen);
+    if (seen) seenDocuments.mark(absolutePath, seen.content, seen.colored);
     recordTicksBySave(absolutePath, previousContent, content);
     emitCommentsAddedBySave(
       { absolutePath, projectDir, relativePath },

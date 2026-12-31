@@ -9,7 +9,7 @@ import {
   setChangeBaseline,
   setChangesVisible,
 } from "./editor-change-highlight";
-import type { StorageBackend } from "./storage";
+import type { DocumentBaseline, StorageBackend } from "./storage";
 
 export interface ChangeHighlightView {
   /** How many changes the colors mark. */
@@ -30,56 +30,67 @@ const EMPTY_VIEW: ChangeHighlightView = {
 };
 
 /**
- * Fetches the baseline the document is compared against (`since`: absent for
- * the last review, else a file path or a git ref), hands it to the editor's
+ * Hands the baseline the document is compared against to the editor's
  * highlight plugin and mirrors the plugin's count and state for the toolbar.
- * `refreshKey` refetches the baseline when it changes (a delivered review
- * starts a new round).
+ * The baseline is `seenBaseline`, unless the page was asked for one (`since`:
+ * "last-review", a file path or a git ref), which is fetched here and again
+ * when `refreshKey` changes (a delivered review starts a new round).
+ * `onShown` runs each time a baseline's colors are on the page.
  */
 export function useChangeHighlight({
   editor,
   backend,
   path,
   since,
+  seenBaseline,
   refreshKey,
+  onShown,
 }: {
   editor: Editor | null;
   backend: StorageBackend | null | undefined;
   path: string | null;
   since: string | null;
+  seenBaseline: DocumentBaseline | null;
   refreshKey?: string | null;
+  onShown?: () => void;
 }) {
   const [view, setView] = useState<ChangeHighlightView>(EMPTY_VIEW);
-  const [baselineLabel, setBaselineLabel] = useState("");
+  const [requested, setRequested] = useState<DocumentBaseline | null>(null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey only re-runs the fetch
   useEffect(() => {
-    if (!editor || !backend?.getDocumentBaseline || !path) return;
+    if (!since || !backend?.getDocumentBaseline || !path) {
+      setRequested(null);
+      return;
+    }
     let cancelled = false;
-
     void backend
       .getDocumentBaseline(path, since)
-      .then((baseline) => {
-        if (cancelled || editor.isDestroyed) return;
-        if (!baseline) {
-          setChangeBaseline(editor, null);
-          setBaselineLabel("");
-          return;
-        }
-        const parsed = criticMarkdownToEditorState(baseline.content);
-        const doc = ProseMirrorNode.fromJSON(editor.schema, parsed.doc);
-        setChangeBaseline(editor, baselineTextsFromDoc(doc));
-        setBaselineLabel(baseline.label);
-      })
       .catch((error) => {
         console.error("Failed to load the baseline for changes:", error);
-        if (!cancelled && !editor.isDestroyed) setChangeBaseline(editor, null);
+        return null;
+      })
+      .then((next) => {
+        if (!cancelled) setRequested(next);
       });
-
     return () => {
       cancelled = true;
     };
-  }, [editor, backend, path, since, refreshKey]);
+  }, [backend, path, since, refreshKey]);
+
+  const baseline = since ? requested : seenBaseline;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new load reports its colors even when the requested baseline is the same
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    if (!baseline) {
+      setChangeBaseline(editor, null);
+      return;
+    }
+    const parsed = criticMarkdownToEditorState(baseline.content);
+    const doc = ProseMirrorNode.fromJSON(editor.schema, parsed.doc);
+    setChangeBaseline(editor, baselineTextsFromDoc(doc));
+    onShown?.();
+  }, [editor, baseline, seenBaseline, onShown]);
 
   useEffect(() => {
     if (!editor) {
@@ -122,7 +133,7 @@ export function useChangeHighlight({
   }, [editor]);
 
   return {
-    view: { ...view, baselineLabel },
+    view: { ...view, baselineLabel: baseline?.label ?? "" },
     toggleVisible,
     next,
     previous,

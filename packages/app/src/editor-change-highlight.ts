@@ -42,8 +42,12 @@ export const changeHighlightPluginKey = new PluginKey<ChangeHighlightState>(
   "roughdraftChangeHighlight",
 );
 
-/** How long after an edit the colors are recomputed. */
-export const CHANGE_HIGHLIGHT_DEBOUNCE_MS = 300;
+/**
+ * How long after an edit the colors are recomputed. Longer than the autosave
+ * delay: a save takes the reader's own edits out of what is colored as new, so
+ * they never flash as a change first.
+ */
+export const CHANGE_HIGHLIGHT_DEBOUNCE_MS = 900;
 
 interface TextBlock {
   pos: number;
@@ -293,7 +297,7 @@ export const ChangeHighlight = Extension.create({
               | ChangeHighlightMeta
               | undefined;
             if (meta?.type === "set-baseline") {
-              return recompute(newState, value, meta.texts, null);
+              return recompute(newState, value, meta.texts, value.currentIndex);
             }
             if (meta?.type === "recompute") {
               return recompute(

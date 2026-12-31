@@ -3509,7 +3509,7 @@ describe("cli", () => {
         });
       });
 
-      it("lists the changes since the last review in plain words", async () => {
+      it("lists the changes the page colors in plain words, however often it runs", async () => {
         const test = createTestDependencies();
         const a = path.join(projectDir, "plan.md");
         fs.writeFileSync(
@@ -3528,11 +3528,51 @@ describe("cli", () => {
         expect(await runCli(["changes", a], test.deps)).toBe(0);
 
         const output = test.logs.join("\n");
-        expect(output).toContain("Baseline: last review");
+        expect(output).toContain("Baseline: last seen");
         expect(output).toContain("2 changes: 1 added, 1 changed, 0 removed");
         expect(output).toContain("was: First paragraph.");
         expect(output).toContain("now: First paragraph, edited.");
         expect(output).toContain("added: Third paragraph.");
+
+        test.logs.length = 0;
+        expect(await runCli(["changes", a], test.deps)).toBe(0);
+        expect(test.logs.join("\n")).toBe(output);
+      });
+
+      it("shows what was last seen and marks a document as seen", async () => {
+        const test = createTestDependencies();
+        const a = path.join(projectDir, "plan.md");
+        fs.writeFileSync(a, "# Plan\n");
+        expect(await runCli(["seen", a], test.deps)).toBe(0);
+        expect(test.logs.at(-1)).toContain("Nothing new since.");
+
+        fs.writeFileSync(a, "# Plan\n\nNew.\n");
+        test.logs.length = 0;
+        expect(await runCli(["seen", a, "--json"], test.deps)).toBe(0);
+        expect(parseOnlyJsonLog(test.logs)).toMatchObject({
+          documentPath: a,
+          unseen: 1,
+          content: "# Plan\n",
+        });
+
+        expect(await runCli(["seen", a, "--mark"], test.deps)).toBe(0);
+        test.logs.length = 0;
+        expect(await runCli(["changes", a], test.deps)).toBe(0);
+        expect(test.logs.at(-1)).toBe("No changes.");
+
+        // The round itself is untouched.
+        test.logs.length = 0;
+        expect(
+          await runCli(["changes", a, "--since", "last-review"], test.deps),
+        ).toBe(0);
+        expect(test.logs.join("\n")).toContain("added: New.");
+      });
+
+      it("needs one path for seen", async () => {
+        const test = createTestDependencies();
+
+        expect(await runCli(["seen", "--mark"], test.deps)).toBe(2);
+        expect(test.errors[0]).toContain("Usage: roughdraft seen");
       });
 
       it("prints the diff and the baseline source as JSON, against a file", async () => {

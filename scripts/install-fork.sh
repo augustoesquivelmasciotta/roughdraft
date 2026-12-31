@@ -126,7 +126,12 @@ if "$roughdraft_bin" status >/dev/null 2>&1; then
         });
       ' "$server_url" || true)"
     reloaded=0
+    # Tells each page that this reload is not the reader's, so what they have
+    # colored as new stays colored (packages/app/src/load-in-view.ts).
+    mark="sessionStorage.setItem('roughdraft.automaticReload', '$(date +%s)-$$')"
     for page in $pages; do
+      orca eval --page "$page" --expression "$mark" --json >/dev/null 2>&1 ||
+        log "Could not mark the reload of $page: its colors count as seen."
       orca reload --page "$page" --json >/dev/null 2>&1 && reloaded=$((reloaded + 1))
     done
     log "Reloaded $reloaded Orca tab(s). Reload any other browser tab on $server_url by hand."

@@ -54,6 +54,7 @@ import { RobotsHighFiveToy } from "./RobotsHighFiveToy";
 import { readLastHandoffAt, writeLastHandoffAt } from "./review-navigation";
 import {
   type CompleteReviewOptions,
+  type DocumentBaseline,
   type Page,
   REVIEW_HANDOFF_TIMEOUT_MS,
   type StorageBackend,
@@ -532,10 +533,14 @@ interface DocumentWorkspaceProps {
    */
   closeOnDelivered?: boolean;
   /**
-   * What to color changes against: a file path or git ref; null for the last
-   * review (the `since` URL param).
+   * What to color changes against (the `since` URL param): "last-review", a
+   * file path or a git ref; null for `seenBaseline`.
    */
   changesSince?: string | null;
+  /** The document as the reader had last seen it before this load. */
+  seenBaseline?: DocumentBaseline | null;
+  /** The colors of this load are on the page. */
+  onChangesShown?: () => void;
   backend: StorageBackend | null;
 }
 
@@ -570,6 +575,8 @@ export function DocumentWorkspace({
   onDiscardReviewChanges,
   closeOnDelivered = true,
   changesSince = null,
+  seenBaseline = null,
+  onChangesShown,
   backend,
 }: DocumentWorkspaceProps) {
   const [documentInteractionMode, setDocumentInteractionMode] =
@@ -613,6 +620,8 @@ export function DocumentWorkspace({
     backend,
     path: activeDocumentPath,
     since: changesSince,
+    seenBaseline,
+    onShown: onChangesShown,
     refreshKey: lastHandoffAt,
   });
   const handoffShortcutLabel = getReviewHandoffShortcutLabel(

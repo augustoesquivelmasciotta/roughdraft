@@ -71,6 +71,7 @@ import type {
 } from "./PageCard";
 import { PreviewBackend } from "./preview-backend";
 import { RoughdraftFormatDemo } from "./RoughdraftFormatDemo";
+import { useSeenBaseline } from "./seen-baseline";
 import {
   type CompleteReviewOptions,
   MarkdownFileConflictError,
@@ -1568,6 +1569,9 @@ function DocumentApp() {
   const mergeBaseRef = useRef<string | null>(null);
   // The agent replies shown since the load, in the order they showed up.
   const shownRepliesRef = useRef<LiveReply[]>([]);
+  const seen = useSeenBaseline(
+    useCallback(() => documentDraftContentRef.current, []),
+  );
   const saveControllerRef = useRef<DocumentSaveController | null>(null);
   const handleSaveControllerChange = useCallback(
     (controller: DocumentSaveController | null) => {
@@ -1692,11 +1696,14 @@ function DocumentApp() {
         }
 
         try {
+          const seenWithSave = seen.updateForSave(ours);
           const saved = await currentBackend.saveMarkdownFile(
             relativePath,
             written,
             disk?.version ?? documentPageRef.current?.version,
+            seenWithSave,
           );
+          seen.handleSaved(seenWithSave);
           const newest = diskDocumentRef.current;
           return {
             saved,
@@ -1714,7 +1721,7 @@ function DocumentApp() {
         }
       }
     },
-    [readDiskVersion],
+    [readDiskVersion, seen.handleSaved, seen.updateForSave],
   );
 
   const loadDocument = useCallback(
@@ -1725,13 +1732,16 @@ function DocumentApp() {
       ]);
       setDocumentInteractionMode(interactionMode);
       applyDocumentPage(nextDocument);
+      void seen.begin(nextBackend, relativePath, nextDocument.content, {
+        pageLoad: true,
+      });
       setActiveDocumentPath(relativePath);
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
       setDocumentChangedOutside(false);
       return nextDocument;
     },
-    [applyDocumentPage],
+    [applyDocumentPage, seen.begin],
   );
 
   useEffect(() => {
@@ -1978,8 +1988,13 @@ function DocumentApp() {
       setDocumentDiskChangeState("clean");
       setDocumentChangedOutside(false);
       setDocumentForceResetKey(resetKey);
+      // It can bring in changes from outside, like a load.
+      const currentPath = activeDocumentPathRef.current;
+      if (backendRef.current && currentPath) {
+        void seen.begin(backendRef.current, currentPath, nextDocument.content);
+      }
     },
-    [applyDocumentPage, handleDocumentSaveStateChange],
+    [applyDocumentPage, handleDocumentSaveStateChange, seen.begin],
   );
 
   // Settles a save conflict. `prefer` picks whose words win where both sides
@@ -2009,6 +2024,7 @@ function DocumentApp() {
               currentPath,
               merged.markdown,
               disk.version,
+              seen.updateForSave(draft),
             )) ?? { ...disk, content: merged.markdown };
           } catch (error) {
             // Written again meanwhile: merge onto that version.
@@ -2035,7 +2051,7 @@ function DocumentApp() {
         return;
       }
     },
-    [replaceWithDocument],
+    [replaceWithDocument, seen.updateForSave],
   );
 
   // Reloading keeps the edits that were never saved: only where both changed
@@ -2077,6 +2093,8 @@ function DocumentApp() {
     const savedDocument = (await currentBackend.saveMarkdownFile(
       currentPath,
       content,
+      undefined,
+      seen.updateForSave(content),
     )) ?? {
       ...currentDocument,
       content,
@@ -2087,7 +2105,12 @@ function DocumentApp() {
       savedDocument,
       `${currentPath}:${savedDocument.version ?? Date.now()}:overwrite`,
     );
-  }, [documentDiskChangeState, replaceWithDocument, resolveDiskConflict]);
+  }, [
+    documentDiskChangeState,
+    replaceWithDocument,
+    resolveDiskConflict,
+    seen.updateForSave,
+  ]);
 
   const handleDiscardReviewChanges = useCallback(async () => {
     const currentBackend = backendRef.current;
@@ -2119,8 +2142,9 @@ function DocumentApp() {
     setDocumentForceResetKey(
       `${currentPath}:${restored.version ?? Date.now()}:discard`,
     );
+    void seen.begin(currentBackend, currentPath, restored.content);
     return true;
-  }, [applyDocumentPage, handleDocumentSaveStateChange]);
+  }, [applyDocumentPage, handleDocumentSaveStateChange, seen.begin]);
 
   const handleCompleteReview = useCallback(
     async (options?: CompleteReviewOptions) => {
@@ -2160,11 +2184,16 @@ function DocumentApp() {
       documentDirtyRef.current = false;
       setDocumentDiskChangeState("clean");
 
-      return currentBackend.completeReview
-        ? currentBackend.completeReview(currentPath, options)
-        : { delivered: false };
+      if (!currentBackend.completeReview) return { delivered: false };
+      const completed = await currentBackend.completeReview(currentPath, {
+        ...options,
+        seen: { content: result.draft },
+      });
+      // A clean round: nothing on the page is new any more.
+      void seen.begin(currentBackend, currentPath, result.draft);
+      return completed;
     },
-    [commitSavedDraft, saveDraftOntoDisk],
+    [commitSavedDraft, saveDraftOntoDisk, seen.begin],
   );
 
   useEffect(() => {
@@ -2318,6 +2347,8 @@ function DocumentApp() {
         onCompleteReview={handleCompleteReview}
         onDiscardReviewChanges={handleDiscardReviewChanges}
         changesSince={getChangesSinceFromLocation()}
+        seenBaseline={seen.baseline}
+        onChangesShown={seen.handleColorsShown}
         backend={backend}
       />
     </main>

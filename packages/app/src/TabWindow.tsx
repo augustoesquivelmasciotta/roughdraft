@@ -37,7 +37,7 @@ export const TAB_DONE_LINGER_MS = 1200;
 interface TabEntry {
   path: string;
   label: string | null;
-  /** What to compare this document against; null means the last review. */
+  /** What to compare this document against; null means as last seen. */
   since: string | null;
   done: boolean;
   openThreads: number;

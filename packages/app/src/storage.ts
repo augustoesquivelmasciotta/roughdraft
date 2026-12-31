@@ -33,6 +33,8 @@ export interface CompleteReviewResult {
 
 export interface CompleteReviewOptions {
   overallComment?: string;
+  /** The text the page shows, so a change on disk it has not loaded stays new. */
+  seen?: Pick<SeenUpdate, "content">;
   // Aborted when the handoff gives up, so a late request is never delivered.
   signal?: AbortSignal;
 }
@@ -66,6 +68,7 @@ export interface StorageBackend {
     relativePath: string,
     content: string,
     expectedVersion?: string,
+    seen?: SeenUpdate,
   ): Promise<Page | undefined>;
   watchMarkdownFile?(
     relativePath: string,
@@ -79,14 +82,18 @@ export interface StorageBackend {
   /** Whether the document differs from how it was when this review round started. */
   getReviewRoundChanged?(relativePath: string): Promise<boolean>;
   /**
-   * The text the document is compared against to show what changed: the last
-   * review (`since` absent or "last-review"), a file path or a git ref.
-   * Resolves null when there is no baseline.
+   * The text the document is compared against when the page was asked for a
+   * given baseline: "last-review", a file path or a git ref. Resolves null when
+   * there is none.
    */
   getDocumentBaseline?(
     relativePath: string,
-    since?: string | null,
+    since: string,
   ): Promise<DocumentBaseline | null>;
+  /** The document as the reader last saw it on the page. */
+  getDocumentSeen?(relativePath: string): Promise<DocumentSeen>;
+  /** A load was in view. */
+  markDocumentSeen?(relativePath: string, seen: SeenUpdate): Promise<void>;
   /** Puts the document back to how it was when this review round started. */
   restoreReviewRound?(relativePath: string): Promise<Page>;
   /**
@@ -111,9 +118,20 @@ export interface StorageBackend {
   openProject(path: string): Promise<void>;
 }
 
+export interface SeenUpdate {
+  /** The document as the reader has now seen it. */
+  content: string;
+  /** What the colors on the page compare with. */
+  colored: string;
+}
+
+export interface DocumentSeen extends SeenUpdate {
+  seenAt: string;
+}
+
 export interface DocumentBaseline {
-  source: "last-review" | "file" | "git";
-  /** What the baseline is, for a tooltip: "last review", a file name, a ref. */
+  source: "last-seen" | "last-review" | "file" | "git";
+  /** What the baseline is, for a tooltip: "last seen", a file name, a ref. */
   label: string;
   content: string;
 }

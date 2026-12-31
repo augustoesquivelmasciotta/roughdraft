@@ -95,3 +95,14 @@
 ### 2026-12-30: full suites and browser runs take turns with the rest of the Mac
 - Decision: `test`, `test:coverage`, `test:e2e` and `test:smoke` run through `scripts/queued.sh`, the Mac's queue (one heavy job at a time, 4 workers, limits doubled for the low priority). In CI it only runs the command.
 - Reason: the user's canon, `~/.claude/rules/one-heavy-job.md`.
+
+### 2026-12-31: what was new on one reload is plain on the next
+- Context: colors compared with the last Done Reviewing, so a review with many small rounds never cleared them (137 changes colored, one or two of them new).
+- Decision: the page colors against the document as the reader last saw it, kept per document in `document-seen/`, apart from the review-round snapshot that restore uses. `--since last-review` keeps the old comparison.
+- Decision: the page confirms a load after one second on screen with its colors showing, and only with the reader at it: window focus, or their pointer, wheel or keys. Automated browsers never confirm, and no read (CLI, MCP, API) does. Reason: Orca reports every background tab as `visible`, so visibility alone would have used up colors nobody saw.
+- Decision: the reader's own edits travel with each save, merged into what they had seen. Where an edit and an unseen outside change touch the same words, it stays colored: a change is never hidden to avoid a false one.
+- Decision: `install:fork` marks its tab reloads as automatic (`sessionStorage`), and the page keeps the colors that were on screen. An Orca restart cannot be told apart from opening the document, so it counts as a load.
+- Decision: code view shows no colors, so a load seen only there does not count.
+- Decision: Done Reviewing starts a clean round from what the page showed; an outside edit it had not loaded is still new on the next load.
+- Reason: the user's request, 2026-12-31 ("if that was new on a previous reload, stops being new").
+- Source: `packages/app/src/seen-baseline.ts`, `packages/app/src/load-in-view.ts`, `packages/server/src/document-seen.ts`

@@ -32,7 +32,7 @@ export function ChangeHighlightControls({
       : `${view.currentIndex + 1} of ${countLabel}`;
   const baseline = view.baselineLabel
     ? `Compared with ${view.baselineLabel}`
-    : "Compared with the last review";
+    : "Compared with the last time you saw it";
 
   return (
     <div

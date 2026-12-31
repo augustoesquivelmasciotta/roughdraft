@@ -4,11 +4,13 @@ import {
   type CompleteReviewResult,
   type DocumentBaseline,
   type DocumentInteractionMode,
+  type DocumentSeen,
   type MarkdownFileChangeEvent,
   MarkdownFileConflictError,
   type Page,
   REVIEW_HANDOFF_TIMEOUT_MS,
   type ReviewWatchStatus,
+  type SeenUpdate,
   type StorageBackend,
   type StoredAsset,
 } from "./storage";
@@ -64,6 +66,7 @@ export class ApiBackend implements StorageBackend {
     relativePath: string,
     content: string,
     expectedVersion?: string,
+    seen?: SeenUpdate,
   ): Promise<Page> {
     const res = await fetch(
       this.buildUrl("/api/markdown-file", { path: relativePath }),
@@ -73,6 +76,7 @@ export class ApiBackend implements StorageBackend {
         body: JSON.stringify({
           content,
           expectedVersion,
+          ...(seen ? { seen } : {}),
           projectPath: this.info.projectPath,
         }),
       },
@@ -186,6 +190,7 @@ export class ApiBackend implements StorageBackend {
             projectPath: this.info.projectPath,
             path: relativePath,
             ...(overallComment ? { overallComment } : {}),
+            ...(options.seen ? { seen: options.seen } : {}),
           }),
           signal: controller.signal,
         },
@@ -242,12 +247,12 @@ export class ApiBackend implements StorageBackend {
 
   async getDocumentBaseline(
     relativePath: string,
-    since?: string | null,
+    since: string,
   ): Promise<DocumentBaseline | null> {
     const res = await fetch(
       this.buildUrl("/api/document-baseline", {
         path: relativePath,
-        since: since?.trim() || "last-review",
+        since,
       }),
     );
     if (res.status === 404) return null;
@@ -268,6 +273,35 @@ export class ApiBackend implements StorageBackend {
     };
   }
 
+  async getDocumentSeen(relativePath: string): Promise<DocumentSeen> {
+    const res = await fetch(
+      this.buildUrl("/api/document-seen", { path: relativePath }),
+    );
+    if (!res.ok) {
+      throw new Error(
+        `Failed to read what was last seen of ${relativePath}: ${res.status}`,
+      );
+    }
+    return res.json();
+  }
+
+  async markDocumentSeen(
+    relativePath: string,
+    seen: SeenUpdate,
+  ): Promise<void> {
+    const res = await fetch(
+      this.buildUrl("/api/document-seen", { path: relativePath }),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seen }),
+      },
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to mark ${relativePath} as seen: ${res.status}`);
+    }
+  }
+
   async restoreReviewRound(relativePath: string): Promise<Page> {
     const res = await fetch(
       this.buildUrl("/api/review-round/restore", { path: relativePath }),
@@ -277,6 +311,7 @@ export class ApiBackend implements StorageBackend {
         body: JSON.stringify({
           projectPath: this.info.projectPath,
           path: relativePath,
+          seen: true,
         }),
       },
     );

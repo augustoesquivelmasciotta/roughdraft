@@ -219,13 +219,13 @@ export function getSessionLabelFromLocation(): string | null {
 
 /**
  * What this page compares the document against to color what changed: the
- * `since` URL param (a file path or a git ref), or null for the last review.
+ * `since` URL param ("last-review", a file path or a git ref), or null for the
+ * document as the reader last saw it.
  */
 export function getChangesSinceFromLocation(): string | null {
-  const since = new URLSearchParams(window.location.search)
-    .get("since")
-    ?.trim();
-  return since && since !== "last-review" ? since : null;
+  return (
+    new URLSearchParams(window.location.search).get("since")?.trim() || null
+  );
 }
 
 export function syncSessionLabelInUrl(sessionLabel: string | null) {

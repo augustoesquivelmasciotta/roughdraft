@@ -558,7 +558,7 @@ describe("mcp", () => {
         ]);
       });
 
-      it("asks for last-review by default and fails with the server's reason when there is no baseline", async () => {
+      it("asks for what the page colors by default and fails with the server's reason when there is no baseline", async () => {
         const { urls, fetchImpl } = baselineFetch(404, {
           error: "No baseline for nope",
         });
@@ -571,7 +571,7 @@ describe("mcp", () => {
             fetchImpl,
           ),
         ).rejects.toThrow("No baseline for nope");
-        expect(urls[0]?.searchParams.get("since")).toBe("last-review");
+        expect(urls[0]?.searchParams.has("since")).toBe(false);
       });
     });
 
