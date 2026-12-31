@@ -1466,7 +1466,10 @@ function printCommandHelp(
     log(
       "                       load colors nothing (a page already open keeps its",
     );
-    log("                       colors until it reloads)");
+    log(
+      "                       colors until it reloads, and typing in it before",
+    );
+    log("                       that takes the mark back)");
     log(
       "  --json               Print {documentPath, seenAt, unseen, content}, where",
     );

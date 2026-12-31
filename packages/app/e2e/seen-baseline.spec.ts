@@ -103,8 +103,16 @@ test.describe("what was new on one reload is plain on the next", () => {
     const agent = await browser.newPage();
     await openMarkdownFile(agent, filePath);
     await expect(blocks(agent)).toHaveText(["Third, new."]);
+    await richTextEditor(agent).getByText("First.").click();
+    await agent.keyboard.press("End");
+    await agent.keyboard.type(" By an agent.");
+    await expect
+      .poll(() => readProjectFile(projectDir, name))
+      .toContain("By an agent.");
     await agent.waitForTimeout(2_000);
     await agent.close();
+
+    expect(await seenText(request)).not.toContain("By an agent.");
 
     // A hidden page of the reader's loads it, then one that says it is
     // visible while the window is not in front, as Orca's background tabs do.
@@ -123,14 +131,14 @@ test.describe("what was new on one reload is plain on the next", () => {
     });
     for (const unseen of [hidden, behind]) {
       await openMarkdownFile(unseen, filePath);
-      await expect(blocks(unseen)).toHaveText(["Third, new."]);
+      await expect(blocks(unseen)).toHaveText([/By an agent/, "Third, new."]);
       await unseen.waitForTimeout(2_000);
     }
     await context.close();
     expect(await seenText(request)).not.toContain("Third, new.");
 
     await page.reload();
-    await expect(blocks(page)).toHaveText(["Third, new."]);
+    await expect(blocks(page)).toHaveText([/By an agent/, "Third, new."]);
     await expectSeen(request, "Third, new.");
     await page.reload();
     await expectPlain(page, "Third, new.");

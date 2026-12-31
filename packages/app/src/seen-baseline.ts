@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { recordLoad, recordLoadSeen, whenLoadSeen } from "./load-in-view";
+import {
+  isAutomatedBrowser,
+  recordLoad,
+  recordLoadSeen,
+  whenLoadSeen,
+} from "./load-in-view";
 import { mergeOutsideChange } from "./outside-change-merge";
 import type { DocumentBaseline, SeenUpdate, StorageBackend } from "./storage";
 
@@ -131,7 +136,14 @@ export function useSeenBaseline(getDraft: () => string | null) {
   /** What to send along with a save of `draft`. */
   const updateForSave = useCallback((draft: string): SeenUpdate | undefined => {
     const load = loadRef.current;
-    return load ? seenUpdate(load, draft) : undefined;
+    // What an agent's browser writes is not the reader's own edit.
+    return load && !isAutomatedBrowser() ? seenUpdate(load, draft) : undefined;
+  }, []);
+
+  /** What the reader has seen once they press Done Reviewing on `draft`. */
+  const seenWhenDone = useCallback((draft: string): string => {
+    const load = loadRef.current;
+    return load && isAutomatedBrowser() ? load.lastSeen : draft;
   }, []);
 
   /** A save of `draft` went through: the page stops coloring those edits. */
@@ -144,7 +156,21 @@ export function useSeenBaseline(getDraft: () => string | null) {
   );
 
   return useMemo(
-    () => ({ baseline, begin, handleColorsShown, updateForSave, handleSaved }),
-    [baseline, begin, handleColorsShown, updateForSave, handleSaved],
+    () => ({
+      baseline,
+      begin,
+      handleColorsShown,
+      updateForSave,
+      seenWhenDone,
+      handleSaved,
+    }),
+    [
+      baseline,
+      begin,
+      handleColorsShown,
+      updateForSave,
+      seenWhenDone,
+      handleSaved,
+    ],
   );
 }

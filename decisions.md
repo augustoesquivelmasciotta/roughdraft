@@ -102,7 +102,7 @@
 - Decision: the page confirms a load after one second on screen with its colors showing, and only with the reader at it: window focus, or their pointer, wheel or keys. Automated browsers never confirm, and no read (CLI, MCP, API) does. Reason: Orca reports every background tab as `visible`, so visibility alone would have used up colors nobody saw.
 - Decision: the reader's own edits travel with each save, merged into what they had seen. Where an edit and an unseen outside change touch the same words, it stays colored: a change is never hidden to avoid a false one.
 - Decision: `install:fork` marks its tab reloads as automatic (`sessionStorage`), and the page keeps the colors that were on screen. An Orca restart cannot be told apart from opening the document, so it counts as a load.
-- Decision: code view shows no colors, so a load seen only there does not count.
+- Decision: code view shows no colors, and a page opened with `--since` colors a different comparison, so a load seen only there does not count.
 - Decision: Done Reviewing starts a clean round from what the page showed; an outside edit it had not loaded is still new on the next load.
 - Reason: the user's request, 2026-12-31 ("if that was new on a previous reload, stops being new").
 - Source: `packages/app/src/seen-baseline.ts`, `packages/app/src/load-in-view.ts`, `packages/server/src/document-seen.ts`

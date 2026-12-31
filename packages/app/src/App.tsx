@@ -2187,13 +2187,13 @@ function DocumentApp() {
       if (!currentBackend.completeReview) return { delivered: false };
       const completed = await currentBackend.completeReview(currentPath, {
         ...options,
-        seen: { content: result.draft },
+        seen: { content: seen.seenWhenDone(result.draft) },
       });
       // A clean round: nothing on the page is new any more.
       void seen.begin(currentBackend, currentPath, result.draft);
       return completed;
     },
-    [commitSavedDraft, saveDraftOntoDisk, seen.begin],
+    [commitSavedDraft, saveDraftOntoDisk, seen.begin, seen.seenWhenDone],
   );
 
   useEffect(() => {

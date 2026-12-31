@@ -35,7 +35,8 @@ const EMPTY_VIEW: ChangeHighlightView = {
  * The baseline is `seenBaseline`, unless the page was asked for one (`since`:
  * "last-review", a file path or a git ref), which is fetched here and again
  * when `refreshKey` changes (a delivered review starts a new round).
- * `onShown` runs each time a baseline's colors are on the page.
+ * `onShown` runs each time the colors of `seenBaseline` are on the page: colors
+ * against anything else can leave out a change the reader has not seen.
  */
 export function useChangeHighlight({
   editor,
@@ -79,7 +80,6 @@ export function useChangeHighlight({
   }, [backend, path, since, refreshKey]);
 
   const baseline = since ? requested : seenBaseline;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new load reports its colors even when the requested baseline is the same
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
     if (!baseline) {
@@ -89,8 +89,8 @@ export function useChangeHighlight({
     const parsed = criticMarkdownToEditorState(baseline.content);
     const doc = ProseMirrorNode.fromJSON(editor.schema, parsed.doc);
     setChangeBaseline(editor, baselineTextsFromDoc(doc));
-    onShown?.();
-  }, [editor, baseline, seenBaseline, onShown]);
+    if (!since) onShown?.();
+  }, [editor, baseline, since, onShown]);
 
   useEffect(() => {
     if (!editor) {

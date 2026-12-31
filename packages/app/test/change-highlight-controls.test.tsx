@@ -132,6 +132,9 @@ describe("Changes toolbar controls", () => {
       "3 changes",
     );
     expect(blocks()).toHaveLength(2);
+    // Changes older than HEAD~1 are not colored here, so this is not a look
+    // at everything that is new.
+    expect(onShown).not.toHaveBeenCalled();
   });
 
   it("colors against what was last seen when there is no since, and says so", async () => {

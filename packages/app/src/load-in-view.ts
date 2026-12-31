@@ -7,7 +7,7 @@ export const LOAD_SEEN_AFTER_MS = 1_000;
 const CHECK_INTERVAL_MS = 200;
 
 /** A browser an agent or a test drives, not one a person reads. */
-function isAutomatedBrowser(): boolean {
+export function isAutomatedBrowser(): boolean {
   return (
     navigator.webdriver === true || /HeadlessChrome/.test(navigator.userAgent)
   );
