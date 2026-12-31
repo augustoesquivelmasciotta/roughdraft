@@ -116,18 +116,18 @@ test.describe("what the reader writes is plain text", () => {
     await asReader(page);
     await openMarkdownFile(page, filePath);
     await typeAfter(page, "First.", " Proposed.");
-    await expect.poll(read).toContain("{++ Proposed.++}");
+    await expect.poll(read).toContain("First. {++Proposed.++}");
 
     await page.reload();
     await expect(richTextEditor(page)).toContainText("Proposed.");
     await page.waitForTimeout(2_000);
-    expect(read()).toContain("{++ Proposed.++}");
+    expect(read()).toContain("First. {++Proposed.++}");
 
     // Once they go back to editing, the next reload takes it in.
     await page.getByTestId("document-mode-trigger").click();
     await page.getByTestId("document-mode-option-editing").click();
     await page.waitForTimeout(1_500);
-    expect(read()).toContain("{++ Proposed.++}");
+    expect(read()).toContain("First. {++Proposed.++}");
     await page.reload();
     await expect.poll(read).toBe("# Plan\n\nFirst. Proposed.\n");
   });
@@ -153,7 +153,11 @@ test.describe("what the reader writes is plain text", () => {
     const saved = read();
     expect(saved).toContain("The team is quite small.\n");
     expect(saved).toContain("{++a longer ++}{#s2}line.");
-    expect(saved).toContain("{++an unsigned ++}");
+    // Saved with an author by now, and not as the reader's.
+    expect(saved).toMatch(
+      /Somebody wrote \{\+\+an unsigned\+\+\}\{#s5\} line\./,
+    );
+    expect(saved).toMatch(/ s5:\n {4}by: AI\n/);
     // A question of theirs nobody answered yet would be lost with it.
     expect(saved).toContain("{++very ++}{#s3}tight.");
     expect(saved).toContain("Is this right?");
@@ -191,5 +195,6 @@ test.describe("what the reader writes is plain text", () => {
     await page.reload();
     await expect.poll(read).toContain("The budget is very tight.\n");
     expect(read()).toContain("{++a longer ++}{#s2}line.");
+    expect(read()).toContain("{++an unsigned++}{#s5} line.");
   });
 });

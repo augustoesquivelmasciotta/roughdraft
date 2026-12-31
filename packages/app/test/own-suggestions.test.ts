@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  criticMarkdownToEditorState,
+  editorStateToCriticMarkdown,
+} from "../src/critic-markup";
+import {
   findOwnSettledSuggestions,
   withoutSuggestions,
 } from "../src/own-suggestions";
@@ -34,5 +38,22 @@ describe("which suggestions of the reader go into the text", () => {
   it("gives back the text from before them", () => {
     expect(withoutSuggestions(doc(mark("s1", "user")), ["s1"])).toBe(doc(""));
     expect(withoutSuggestions(doc(""), ["s1"])).toBe(doc(""));
+  });
+
+  // The page writes every suggestion with an author on save. Signing one that
+  // had none as the reader's would take it in on the reload after.
+  it.each([
+    ["with no metadata", "{++word ++}"],
+    ["whose attributes name nobody", `{++word ++}{id="s1" at="${AT}"}`],
+  ])("a save never signs as theirs one %s", (_case, inline) => {
+    const { doc: content, comments } = criticMarkdownToEditorState(doc(inline));
+    const { roughdraftSource: _source, ...edited } =
+      content as typeof content & {
+        roughdraftSource?: unknown;
+      };
+    const saved = editorStateToCriticMarkdown(edited, comments);
+
+    expect(saved).toContain('by="AI"');
+    expect(findOwnSettledSuggestions(saved, saved)).toEqual([]);
   });
 });

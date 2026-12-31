@@ -609,6 +609,12 @@ function createChangeWithContext(
   };
 }
 
+/**
+ * Whose a suggestion with no author is. The page signs everything its reader
+ * writes, so it came from an agent, and never goes into the text by itself.
+ */
+const UNSIGNED = "AI";
+
 function parseChangeMetadata(
   metadataText: string | undefined,
   endmatter: ReviewEndmatterContext,
@@ -619,9 +625,10 @@ function parseChangeMetadata(
   const reference = metadataText?.match(metadataReferencePattern);
   if (reference) {
     const id = reference[1] ?? "";
+    const entry = endmatter.suggestions.get(id);
     const parsed = commentPartialFromEndmatterEntry(
       id,
-      endmatter.suggestions.get(id),
+      typeof entry?.by === "string" ? entry : { ...entry, by: UNSIGNED },
       { includeParent: false, metadataFormat: "reference" },
     );
     return {
@@ -635,12 +642,13 @@ function parseChangeMetadata(
     };
   }
 
-  if (!metadataText) return { partial: {}, format: null };
+  if (!metadataText) {
+    return { partial: authorFields(UNSIGNED), format: null };
+  }
 
-  const parsed = commentPartialFromFields(
-    parseAttributeFields(metadataText),
-    "attributes",
-  );
+  const fields = parseAttributeFields(metadataText);
+  if (!fields.has("by")) fields.set("by", UNSIGNED);
+  const parsed = commentPartialFromFields(fields, "attributes");
   return {
     partial: {
       changeId: parsed.id,

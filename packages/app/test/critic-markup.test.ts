@@ -859,7 +859,7 @@ const command = "{==roughdraft open==}{>>test<<}{id="c1" by="user" at="2026-04-2
     );
 
     expect(editorStateToCriticMarkdown(doc, comments)).toMatch(
-      /^Add \{\+\+new text\+\+\}\{id="s1" by="user" at="[^"]+"\} here\.\n$/,
+      /^Add \{\+\+new text\+\+\}\{id="s1" by="AI" at="[^"]+"\} here\.\n$/,
     );
   });
 
