@@ -88,4 +88,14 @@ describe("watchOpenRequests", () => {
 
     expect(fetchedUrls.length).toBe(requestsAfterStop);
   });
+
+  // React's development mode starts and stops every effect once on mount. A
+  // poll sent then left a tab on the server that nobody listened in, and the
+  // next open request could go to it.
+  it("never reaches the server when stopped right away", async () => {
+    watchOpenRequests("/work/draft.md", () => {})();
+    await vi.advanceTimersByTimeAsync(2_500);
+
+    expect(fetchedUrls).toEqual([]);
+  });
 });

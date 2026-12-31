@@ -60,7 +60,8 @@ export function watchOpenRequests(
     }
   };
 
-  void poll();
+  // On the next tick, so a listener stopped right away never registers a tab.
+  timer = setTimeout(poll, 0);
 
   return () => {
     stopped = true;
