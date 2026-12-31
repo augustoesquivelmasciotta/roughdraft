@@ -25,6 +25,10 @@ The decision: a command never starts a server while one may be running.
 - `watch`, `open`, `changes`, `mode` and `tabs add` use the server whose tab list names the document, and the managed one otherwise. An explicit `--state-file` or `--state-dir` is a choice of server and skips that lookup.
 - A watch ends with an error, at once, when its server dies or restarts or `server.json` stops naming it; `--timeout` always ends it.
 
+## Clarification (2026-12-31): The Reader's Own Edits
+
+What the reader types is plain text in the file, so CriticMarkup no longer says whose it is. The server keeps that apart, one small file per document under `hand-edits/` in its state dir, written with each save of a page the reader is at. Losing it loses only the "who", never content.
+
 ## What This Explicitly Does Not Mean
 
 The state file is not a project database, collaboration backend, sync system, or persistent document model.

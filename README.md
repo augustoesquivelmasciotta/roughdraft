@@ -74,7 +74,9 @@ roughdraft status
 roughdraft stop
 ```
 
-While a document is open, an agent's replies to its comment threads (`roughdraft reply <path> --to <id> "..."`) show up in the page at once. Other changes made to the file from outside wait for a reload (Cmd+R). The page remembers whether each document was left in Editing, Suggesting or Viewing; `roughdraft mode <path> [editing|suggesting|viewing]` reads or sets it.
+While a document is open, an agent's replies to its comment threads (`roughdraft reply <path> --to <id> "..."`) show up in the page at once. Other changes made to the file from outside wait for a reload (Cmd+R). The page remembers whether each document was left in Editing, Suggesting or Viewing; `roughdraft mode <path> [editing|suggesting|viewing]` reads or sets it. A document with none saved opens in Editing.
+
+What you type in Editing is plain text in the file, with no mark that says it is yours. Your agent still sees it: `roughdraft changes <path> --by-user` lists only what you changed by hand, and Done Reviewing hands that list over with the event (`handEdits`). Suggestions of yours that are still pending go into the text on your next reload, once the page has been in view, unless you left that document in Suggesting; one with a comment you have not read, or that nobody answered, waits. An agent's suggestions always wait for you.
 
 A reload colors what changed since the last load you saw, so what was new on one reload is plain on the next. A load counts as seen after a second in view with you at the page; a background tab, an automated browser and any CLI or MCP read never count, and your own edits are not colored as new. `roughdraft changes <path>` lists the same changes (`--since last-review` compares with the last Done Reviewing instead), `roughdraft seen <path>` shows when you last saw the document and how much is new since, and `roughdraft seen <path> --mark` marks it as seen.
 

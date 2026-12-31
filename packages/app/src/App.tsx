@@ -64,6 +64,7 @@ import { cn } from "./lib/utils";
 import { graftReplies, type LiveReply } from "./live-replies";
 import { watchOpenRequests } from "./open-requests";
 import { mergeOutsideChange } from "./outside-change-merge";
+import { findOwnSettledSuggestions } from "./own-suggestions";
 import type {
   DocumentInteractionMode,
   DocumentSaveController,
@@ -1486,6 +1487,8 @@ export function PreviewPage() {
         onDocumentLocalContentChange={() => {}}
         documentDiskChangeState="clean"
         documentForceResetKey={previewForceResetKey}
+        // The preview shows what suggesting looks like.
+        initialInteractionMode="suggesting"
         onReloadDocumentFromDisk={handleResetPreview}
         onKeepEditingWithoutAutosave={() => {}}
         onOverwriteDocumentOnDisk={() => {}}
@@ -1550,6 +1553,8 @@ function DocumentApp() {
   // The mode the document was last left in; read before the editor shows.
   const [documentInteractionMode, setDocumentInteractionMode] =
     useState<DocumentInteractionMode | null>(null);
+  const documentInteractionModeRef = useRef(documentInteractionMode);
+  documentInteractionModeRef.current = documentInteractionMode;
   const backendRef = useRef<StorageBackend | null>(null);
   const documentPageRef = useRef<Page | null>(null);
   const activeDocumentPathRef = useRef<string | null>(activeDocumentPath);
@@ -1569,10 +1574,17 @@ function DocumentApp() {
   const mergeBaseRef = useRef<string | null>(null);
   // The agent replies shown since the load, in the order they showed up.
   const shownRepliesRef = useRef<LiveReply[]>([]);
+  const saveControllerRef = useRef<DocumentSaveController | null>(null);
   const seen = useSeenBaseline(
     useCallback(() => documentDraftContentRef.current, []),
+    useCallback((shown, lastSeen) => {
+      // Left in suggesting by the reader: their suggestions stay suggestions.
+      if (documentInteractionModeRef.current === "suggesting") return [];
+      const ids = findOwnSettledSuggestions(shown, lastSeen);
+      if (ids.length === 0) return ids;
+      return saveControllerRef.current?.acceptSuggestions(ids) ?? [];
+    }, []),
   );
-  const saveControllerRef = useRef<DocumentSaveController | null>(null);
   const handleSaveControllerChange = useCallback(
     (controller: DocumentSaveController | null) => {
       saveControllerRef.current = controller;

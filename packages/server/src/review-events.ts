@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { HandEdit } from "./hand-edits.js";
 
 export interface ReviewCompletedEventInput {
   documentPath: string;
@@ -13,6 +14,8 @@ export interface ReviewCompletedEventInput {
     unresolved: number;
   };
   overallComment?: string;
+  /** What the reader changed by hand in the round this closes. */
+  handEdits?: HandEdit[];
 }
 
 export type ReviewDoneReason = "overall-comment" | "threads-cleared";

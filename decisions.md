@@ -106,3 +106,14 @@
 - Decision: Done Reviewing starts a clean round from what the page showed; an outside edit it had not loaded is still new on the next load.
 - Reason: the user's request, 2026-12-31 ("if that was new on a previous reload, stops being new").
 - Source: `packages/app/src/seen-baseline.ts`, `packages/app/src/load-in-view.ts`, `packages/server/src/document-seen.ts`
+
+### 2026-12-31: what the reader writes is plain text, and the server remembers it was theirs
+- Context: every document opened in Suggesting, so the user's own edits came back as suggestions on every reload.
+- Decision: a document with no saved mode opens in Editing. A saved mode still wins. The website's preview keeps Suggesting, since it shows what suggesting is.
+- Decision: on a reload the reader has seen (same signal as the colors), their own pending suggestions go into the text, unless the document was left in Suggesting. Only `by: user` counts as theirs: an unsigned suggestion is somebody else's, since the page always signs.
+- Decision: a suggestion of theirs with comments waits while accepting it would lose something: a comment they have not seen on an earlier load, or a last word of theirs nobody answered.
+- Decision: accepting them stays out of the undo history, and does not run on the reload `install:fork` makes nor in an automated browser.
+- Decision: the server records what the page saves with the reader at it, block by block, in `hand-edits/`: `roughdraft changes --by-user`, the MCP's `byUser`, and `handEdits` in the Done Reviewing event. `--since last-review` was not enough: it mixes in the agent's edits, and Done Reviewing empties it right when the agent reads.
+- Decision: `unanswered` does not list these edits. They are final text and ask for no answer. Suggestions still pending are listed as before.
+- Reason: the user's request, 2026-12-31 ("this changes should also get accepted from reload to reload and stop showing up as suggestions when im the one writing it").
+- Source: `packages/app/src/own-suggestions.ts`, `packages/app/src/seen-baseline.ts`, `packages/server/src/hand-edits.ts`

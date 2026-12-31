@@ -149,8 +149,7 @@ test.describe("markdown round-trips", () => {
     await expect
       .poll(() => readProjectFile(projectDir, "untouched.md"))
       .toContain("Edited");
-    // Typing in Suggesting mode adds a suggestion entry to the endmatter;
-    // everything else, body and existing endmatter, stays byte-identical.
+    // Everything else, body and endmatter, stays byte-identical.
     const saved = readProjectFile(projectDir, "untouched.md");
     const [savedBody, savedEndmatter] = saved.split("\n---\n");
     const [originalBody, originalEndmatter] = original.split("\n---\n");
@@ -164,7 +163,7 @@ test.describe("markdown round-trips", () => {
         expect(line).toBe(originalLines[index]);
       }
     });
-    expect(savedEndmatter?.startsWith(originalEndmatter ?? "")).toBe(true);
+    expect(savedEndmatter).toBe(originalEndmatter);
   });
 
   test("saves a rich-text edit without flattening a fence that holds a comment @smoke", async ({

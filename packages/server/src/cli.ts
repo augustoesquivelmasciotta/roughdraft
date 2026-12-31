@@ -11,6 +11,7 @@ import {
   validateRoughdraftMarkdown,
 } from "@roughdraft/rfm";
 import { isDocumentMode } from "./document-mode.js";
+import { fetchHandEdits, type HandEdit } from "./hand-edits.js";
 import {
   ROUGHDRAFT_BIND_HOST,
   ROUGHDRAFT_DEFAULT_PORT,
@@ -226,6 +227,8 @@ interface ParsedCommandOptions {
   noWatch: boolean;
   printUrl: boolean;
   port?: string;
+  /** Only what the user changed by hand (`changes`). */
+  byUser: boolean;
   /** What to compare against (`open`, `tabs add`, `changes`). */
   since?: string;
   /** Tab window to act in (the `tabs` subcommands). */
@@ -356,12 +359,14 @@ function parseCommandOptions(
     allowWatch?: boolean;
     allowWindow?: boolean;
     allowBackend?: boolean;
+    allowByUser?: boolean;
   },
 ): ParsedCommandOptions {
   const parsed: ParsedCommandOptions = {
     all: false,
     batchWindowSeconds: 0.25,
     batchWindowExplicit: false,
+    byUser: false,
     comments: false,
     help: false,
     json: false,
@@ -396,6 +401,12 @@ function parseCommandOptions(
     if (arg === "--all") {
       if (!options.allowAll) throw new Error(`Unknown flag: ${arg}`);
       parsed.all = true;
+      continue;
+    }
+
+    if (arg === "--by-user") {
+      if (!options.allowByUser) throw new Error(`Unknown flag: ${arg}`);
+      parsed.byUser = true;
       continue;
     }
 
@@ -1417,6 +1428,7 @@ function printCommandHelp(
   if (command === "changes") {
     log("Usage:");
     log("  roughdraft changes <path> [--since <x>] [--json]");
+    log("  roughdraft changes <path> --by-user [--all] [--json]");
     log("");
     log(
       "Lists what is new, changed or removed in a document since a baseline. With",
@@ -1432,7 +1444,25 @@ function printCommandHelp(
     );
     log("and comments are not content.");
     log("");
+    log(
+      "With --by-user, only what the user changed by hand on the page, apart from",
+    );
+    log(
+      "what an agent wrote: what they type is plain text in the file, with no mark",
+    );
+    log(
+      "of whose it is. It lists the round running now and the last one before it",
+    );
+    log(
+      "with edits, so it works before and after Done Reviewing. Suggestions they",
+    );
+    log("accepted count; formatting alone and ticked boxes do not.");
+    log("");
     log("Flags:");
+    log(
+      "  --by-user            Only the user's own edits, with the time of each",
+    );
+    log("  --all                With --by-user: older review rounds too");
     log(
       "  --since <x>          last-review (the document at the last Done Reviewing,",
     );
@@ -1440,7 +1470,12 @@ function printCommandHelp(
       "                       or at first open), last-seen (as the user last saw it),",
     );
     log("                       a file path, or a git ref");
-    log("  --json               Print the diff plus {source, label}");
+    log(
+      "  --json               Print the diff plus {source, label}; with --by-user,",
+    );
+    log(
+      "                       {documentPath, edits: [{kind, oldText, newText, at, round}]}",
+    );
     log("");
     log(
       "Exit 0 with the changes listed (or none), 1 when there is no baseline.",
@@ -1483,8 +1518,13 @@ function printCommandHelp(
     log("");
     log("The mode the document opens in, the same one the page's mode menu");
     log("sets. With no mode, shows the saved one; a document with none opens");
-    log("suggesting. A page already open takes a new one on reload. Same as");
-    log("the MCP roughdraft_document_mode tool.");
+    log("editing: what the user types is plain text (`roughdraft changes");
+    log("--by-user` lists it). In a document left in suggesting it is a");
+    log("suggestion, and stays one; in any other mode, the user's own pending");
+    log("suggestions go into the text on their next reload, except one with a");
+    log("comment still unread or unanswered. An agent's suggestions always");
+    log("wait for them. A page already open takes a new mode on reload. Same");
+    log("as the MCP roughdraft_document_mode tool.");
     return;
   }
 
@@ -1549,6 +1589,10 @@ function printCommandHelp(
       "read straight from disk: no server is started or needed. A directory is",
     );
     log("scanned recursively for .md files (default: the current directory).");
+    log(
+      "Text the reviewer typed straight into the document asks for no answer",
+    );
+    log("and is not listed: see `roughdraft changes --by-user`.");
     log("Always exits 0.");
     log("");
     log("Flags:");
@@ -3227,10 +3271,23 @@ async function runWatch(
 
   deps.log(`Review completed for ${target.openPath}.`);
   deps.log(`Received ${(payload.events ?? []).length} event(s).`);
+  logHandEdits(deps, payload.events);
   if (options.loop) {
     deps.log(describeDoneSignal(doneReason, latestEvent?.summary?.unresolved));
   }
   return 0;
+}
+
+/** Their edits leave no mark in the file, so the review says there are some. */
+function logHandEdits(deps: CliDependencies, events: unknown[] = []): void {
+  const edited = (events as Partial<ReviewCompletedEvent>[]).some(
+    (event) => (event.handEdits?.length ?? 0) > 0,
+  );
+  if (edited) {
+    deps.log(
+      "The user also edited the text by hand: `roughdraft changes <path> --by-user` lists it.",
+    );
+  }
 }
 
 // `watch --comments`: one JSON line per new comment, or the review.completed
@@ -3304,6 +3361,7 @@ function reportCommentsWatch(
       }
     } else {
       deps.log(`Review completed for ${openPath}.`);
+      logHandEdits(deps, [event]);
       if (options.loop) {
         deps.log(
           describeDoneSignal(event.doneReason, event.summary.unresolved),
@@ -3554,6 +3612,7 @@ async function runWatchMany(
         );
       } else {
         deps.log(`Review completed for ${target.openPath}.`);
+        logHandEdits(deps, payload.events);
       }
     }),
   );
@@ -3861,7 +3920,8 @@ async function runTabs(
   return ok ? 0 : 1;
 }
 
-const CHANGES_USAGE = "Usage: roughdraft changes <path> [--since <x>] [--json]";
+const CHANGES_USAGE =
+  "Usage: roughdraft changes <path> [--since <x> | --by-user [--all]] [--json]";
 
 /** `roughdraft changes <path>`: the document compared with a baseline. */
 async function runChanges(
@@ -3871,7 +3931,11 @@ async function runChanges(
 ): Promise<number> {
   let options: ParsedCommandOptions;
   try {
-    options = parseCommandOptions(args, { allowSince: true });
+    options = parseCommandOptions(args, {
+      allowSince: true,
+      allowByUser: true,
+      allowAll: true,
+    });
   } catch (error) {
     deps.error(error instanceof Error ? error.message : "Invalid usage.");
     return USAGE_ERROR;
@@ -3880,7 +3944,10 @@ async function runChanges(
     printCommandHelp("changes", deps.log);
     return 0;
   }
-  if (options.positionals.length !== 1) {
+  if (
+    options.positionals.length !== 1 ||
+    (options.byUser ? options.since !== undefined : options.all)
+  ) {
     deps.error(CHANGES_USAGE);
     return USAGE_ERROR;
   }
@@ -3903,6 +3970,9 @@ async function runChanges(
     documentPath: absolutePath,
   });
   const baseUrl = buildPublicBaseUrl(ensured.server.port);
+  if (options.byUser) {
+    return printHandEdits(deps, baseUrl, absolutePath, options.all, json);
+  }
   const url = new URL("/api/document-baseline", baseUrl);
   url.searchParams.set("projectPath", projectDir);
   url.searchParams.set("path", path.basename(absolutePath));
@@ -3982,6 +4052,45 @@ async function runChanges(
       deps.log(`  ${where}: changed`);
       deps.log(`    was: ${change.oldText}`);
       deps.log(`    now: ${change.newText}`);
+    }
+  }
+  return 0;
+}
+
+/** `roughdraft changes <path> --by-user`: what the user changed by hand. */
+async function printHandEdits(
+  deps: CliDependencies,
+  baseUrl: string,
+  documentPath: string,
+  all: boolean,
+  json: boolean,
+): Promise<number> {
+  let edits: HandEdit[];
+  try {
+    edits = await fetchHandEdits(deps.fetchImpl, baseUrl, documentPath, all);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (json) emitJson(deps.log, { documentPath, edits: null, error: message });
+    else deps.error(message);
+    return 1;
+  }
+  if (json) {
+    emitJson(deps.log, { documentPath, edits });
+    return 0;
+  }
+  if (edits.length === 0) {
+    deps.log("The user changed nothing by hand.");
+    return 0;
+  }
+  for (const edit of edits) {
+    if (edit.kind === "added") {
+      deps.log(`${edit.at}: added: ${edit.newText}`);
+    } else if (edit.kind === "removed") {
+      deps.log(`${edit.at}: removed: ${edit.oldText}`);
+    } else {
+      deps.log(`${edit.at}: changed`);
+      deps.log(`    was: ${edit.oldText}`);
+      deps.log(`    now: ${edit.newText}`);
     }
   }
   return 0;
@@ -4149,7 +4258,7 @@ async function runMode(
   if (json) {
     emitJson(deps.log, { documentPath: absolutePath, mode: saved ?? null });
   } else {
-    deps.log(saved ?? "suggesting (default, none saved)");
+    deps.log(saved ?? "editing (default, none saved)");
   }
   return 0;
 }

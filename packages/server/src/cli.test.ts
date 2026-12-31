@@ -3568,6 +3568,56 @@ describe("cli", () => {
         expect(test.logs.join("\n")).toContain("added: New.");
       });
 
+      it("lists what the user changed by hand, apart from an agent's edits", async () => {
+        const test = createTestDependencies();
+        const a = path.join(projectDir, "plan.md");
+        fs.writeFileSync(a, "# Plan\n\nFirst.\n");
+        expect(await runCli(["changes", a, "--by-user"], test.deps)).toBe(0);
+        expect(test.logs.at(-1)).toBe("The user changed nothing by hand.");
+
+        fs.writeFileSync(a, "# Plan\n\nFirst.\n\nBy the agent.\n");
+        const { port } = JSON.parse(
+          fs.readFileSync(getServerStateFilePath(test.deps.env), "utf8"),
+        ) as { port: number };
+        const content = "# Plan\n\nFirst, by hand.\n\nBy the agent.\n";
+        await fetch(
+          `http://127.0.0.1:${port}/api/markdown-file?${new URLSearchParams({ projectPath: projectDir, path: "plan.md" })}`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content, seen: { content } }),
+          },
+        );
+
+        test.logs.length = 0;
+        expect(await runCli(["changes", a, "--by-user"], test.deps)).toBe(0);
+        const output = test.logs.join("\n");
+        expect(output).toContain("was: First.");
+        expect(output).toContain("now: First, by hand.");
+        expect(output).not.toContain("By the agent.");
+
+        test.logs.length = 0;
+        expect(
+          await runCli(["changes", a, "--by-user", "--json"], test.deps),
+        ).toBe(0);
+        expect(parseOnlyJsonLog(test.logs)).toMatchObject({
+          documentPath: a,
+          edits: [{ kind: "changed", newText: "First, by hand." }],
+        });
+      });
+
+      it("refuses flags that do not go together", async () => {
+        const test = createTestDependencies();
+
+        expect(
+          await runCli(
+            ["changes", "a.md", "--by-user", "--since", "main"],
+            test.deps,
+          ),
+        ).toBe(2);
+        expect(await runCli(["changes", "a.md", "--all"], test.deps)).toBe(2);
+      });
+
       it("needs one path for seen", async () => {
         const test = createTestDependencies();
 
@@ -3630,7 +3680,7 @@ describe("cli", () => {
         fs.writeFileSync(a, "# Plan\n");
 
         expect(await runCli(["mode", a], test.deps)).toBe(0);
-        expect(test.logs.at(-1)).toBe("suggesting (default, none saved)");
+        expect(test.logs.at(-1)).toBe("editing (default, none saved)");
 
         expect(await runCli(["mode", a, "editing"], test.deps)).toBe(0);
         test.logs.length = 0;

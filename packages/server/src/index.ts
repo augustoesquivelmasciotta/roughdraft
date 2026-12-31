@@ -16,6 +16,7 @@ import {
   readSeenUpdate,
 } from "./document-seen.js";
 import { DocumentModeStore, isDocumentMode } from "./document-mode.js";
+import { HandEditStore } from "./hand-edits.js";
 import { checkLinkFrame, isFramableUrl } from "./link-frame.js";
 import {
   hasNonLoopbackHost,
@@ -549,6 +550,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     path.join(stateDir, "document-modes"),
   );
   const tickStore = TickStore.forStateDir(stateDir);
+  const handEdits = new HandEditStore(stateDir);
   const tabPages = new TabPageStore(stateDir);
   const remoteSessions = new Map<string, RemoteSession>();
 
@@ -872,6 +874,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
         version: fileVersionFromFile(target.absolutePath),
         summary: index.summary,
         overallComment,
+        handEdits: handEdits.endRound(target.absolutePath),
       });
 
       reviewRounds.reset(target.absolutePath, persistedMarkdown);
@@ -911,6 +914,18 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     }
     documentModes.set(target.absolutePath, mode);
     res.json({ mode });
+  });
+
+  // What the reader changed by hand, apart from what an agent wrote.
+  app.get("/api/hand-edits", (req, res) => {
+    const target = markdownPathFromRequest(req, res);
+    if (!target) return;
+
+    res.json({
+      edits: handEdits.list(target.absolutePath, {
+        all: req.query.all === "true",
+      }),
+    });
   });
 
   app.get("/api/review-round", (req, res) => {
@@ -1005,6 +1020,7 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
       // The same write as a normal save, so watchers and the live view update.
       fs.writeFileSync(target.absolutePath, snapshot.content);
       recordDocumentSave(target.absolutePath);
+      handEdits.discardRound(target.absolutePath);
       // The reader discarded it from the page, so the result is not news.
       if (req.body?.seen === true) {
         seenDocuments.mark(target.absolutePath, snapshot.content);
@@ -1134,7 +1150,13 @@ export function createApp(options: CreateAppOptions = {}): CreateAppResult {
     // The reader's own edits travel with the text they were typed on, so the
     // next load does not show them as new.
     const seen = readSeenUpdate(req.body.seen);
-    if (seen) seenDocuments.mark(absolutePath, seen.content, seen.colored);
+    if (seen) {
+      seenDocuments.mark(absolutePath, seen.content, seen.colored);
+      // Only a page the reader is at sends it, so this save is theirs.
+      if (previousContent !== null) {
+        handEdits.recordSave(absolutePath, previousContent, content);
+      }
+    }
     recordTicksBySave(absolutePath, previousContent, content);
     emitCommentsAddedBySave(
       { absolutePath, projectDir, relativePath },

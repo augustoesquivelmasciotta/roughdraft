@@ -6,6 +6,7 @@ import {
   whenLoadSeen,
 } from "./load-in-view";
 import { mergeOutsideChange } from "./outside-change-merge";
+import { withoutSuggestions } from "./own-suggestions";
 import type { DocumentBaseline, SeenUpdate, StorageBackend } from "./storage";
 
 interface LoadedDocument {
@@ -18,6 +19,8 @@ interface LoadedDocument {
   /** What this load's colors compare with; `lastSeen`, but for a kept reload. */
   colored: string;
   label: string;
+  /** The reader reloaded the page, rather than the page taking in new text. */
+  reload: boolean;
   /** This load was in view: the reader has seen `shown`. */
   seen: boolean;
 }
@@ -48,8 +51,14 @@ function seenUpdate(load: LoadedDocument, draft: string): SeenUpdate {
  * A load counts as seen only once its colors were on the page and the page was
  * in view (`load-in-view.ts`). The reader's own edits go into what they have
  * seen with each save, so they never come back as new.
+ *
+ * `takeInOwnSuggestions` runs once a reload was seen, puts the reader's own
+ * suggestions into the text and returns their ids.
  */
-export function useSeenBaseline(getDraft: () => string | null) {
+export function useSeenBaseline(
+  getDraft: () => string | null,
+  takeInOwnSuggestions: (shown: string, lastSeen: string) => string[],
+) {
   const loadRef = useRef<LoadedDocument | null>(null);
   const beginRef = useRef(0);
   const stopWaitingRef = useRef<(() => void) | null>(null);
@@ -84,6 +93,7 @@ export function useSeenBaseline(getDraft: () => string | null) {
       if (!backend.getDocumentSeen) return;
 
       const keepColors = pageLoad && recordLoad(path).keepColors;
+      const reload = pageLoad && !keepColors;
       try {
         const stored = await backend.getDocumentSeen(path);
         if (turn !== beginRef.current) return;
@@ -94,6 +104,7 @@ export function useSeenBaseline(getDraft: () => string | null) {
           lastSeen: stored.content,
           colored: keepColors ? stored.colored : stored.content,
           label: `last seen (${stored.seenAt})`,
+          reload,
           seen: false,
         };
         loadRef.current = load;
@@ -121,6 +132,19 @@ export function useSeenBaseline(getDraft: () => string | null) {
       if (loadRef.current !== load) return;
       load.seen = true;
       recordLoadSeen(load.path);
+      if (load.reload) {
+        const taken = takeInOwnSuggestions(
+          getDraft() ?? load.shown,
+          load.lastSeen,
+        );
+        if (taken.length > 0) {
+          // The marks and the text that replaced them are one edit of theirs:
+          // compared without the marks, it does not come up as new.
+          load.shown = withoutSuggestions(load.shown, taken);
+          load.lastSeen = withoutSuggestions(load.lastSeen, taken);
+          load.colored = withoutSuggestions(load.colored, taken);
+        }
+      }
       load.backend
         .markDocumentSeen?.(
           load.path,
@@ -131,7 +155,7 @@ export function useSeenBaseline(getDraft: () => string | null) {
           console.error("Failed to mark the document as seen:", error);
         });
     });
-  }, [getDraft]);
+  }, [getDraft, takeInOwnSuggestions]);
 
   /** What to send along with a save of `draft`. */
   const updateForSave = useCallback((draft: string): SeenUpdate | undefined => {

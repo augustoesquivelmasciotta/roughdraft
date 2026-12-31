@@ -8,6 +8,7 @@ import {
   markRoughdraftResolved,
 } from "@roughdraft/rfm";
 import { DOCUMENT_MODES, isDocumentMode } from "./document-mode.js";
+import { fetchHandEdits } from "./hand-edits.js";
 import { resolveOrcaTarget } from "./orca.js";
 import { replyToComment } from "./review-comments.js";
 import { DEFAULT_COMMENT_BATCH_WINDOW_MS } from "./review-events.js";
@@ -101,7 +102,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_get_changes",
     description:
-      "What is new, changed or removed in a Markdown file since a baseline, the same comparison the page colors (the CLI's `roughdraft changes`). Without `since`, against the document as the user last saw it on the page (reading it here does not count as seen); once they have seen the current text, what that load colored. `since` can be `last-review` (the document at the last Done Reviewing, or at first open), a file path, or a git ref. Returns {changes, summary, source, label}; each change has kind, line, oldText, newText. Review marks and comments are not content. Fails when there is no baseline.",
+      "What is new, changed or removed in a Markdown file since a baseline, the same comparison the page colors (the CLI's `roughdraft changes`). Without `since`, against the document as the user last saw it on the page (reading it here does not count as seen); once they have seen the current text, what that load colored. `since` can be `last-review` (the document at the last Done Reviewing, or at first open), a file path, or a git ref. Returns {changes, summary, source, label}; each change has kind, line, oldText, newText. Review marks and comments are not content. Fails when there is no baseline. With `byUser`, only what the user changed by hand on the page, apart from what an agent wrote (what they type is plain text in the file, with no mark of whose it is): returns {edits}, each with kind, oldText, newText, at and round, for the review round running now and the last one before it with edits; `all` adds older rounds. The same as `roughdraft changes --by-user`.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -109,6 +110,8 @@ const tools: ToolDefinition[] = [
       properties: {
         path: { type: "string" },
         since: { type: "string" },
+        byUser: { type: "boolean" },
+        all: { type: "boolean" },
       },
     },
   },
@@ -188,7 +191,7 @@ const tools: ToolDefinition[] = [
   {
     name: "roughdraft_document_mode",
     description:
-      "Show or set the mode a Markdown file opens in (editing, suggesting or viewing), the same setting as the page's mode menu and `roughdraft mode`. Omit mode to read it; null means none saved, which opens suggesting. A page already open takes a new mode on reload.",
+      "Show or set the mode a Markdown file opens in (editing, suggesting or viewing), the same setting as the page's mode menu and `roughdraft mode`. Omit mode to read it; null means none saved, which opens editing. A page already open takes a new mode on reload.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -458,7 +461,21 @@ export async function callTool(
   if (name === "roughdraft_get_changes") {
     const documentPath = requireDocumentPath({ documentPath: args.path });
     const since = typeof args.since === "string" ? args.since.trim() : "";
+    if (args.byUser === true && since) {
+      throw new Error("Use since or byUser, not both.");
+    }
     const server = await requireServer(env, fetchImpl, documentPath);
+    if (args.byUser === true) {
+      return {
+        documentPath,
+        edits: await fetchHandEdits(
+          fetchImpl,
+          server.url,
+          documentPath,
+          args.all === true,
+        ),
+      };
+    }
     const url = new URL("/api/document-baseline", server.url);
     url.searchParams.set("projectPath", path.dirname(documentPath));
     url.searchParams.set("path", path.basename(documentPath));

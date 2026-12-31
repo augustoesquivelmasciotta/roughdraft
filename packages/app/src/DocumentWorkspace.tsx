@@ -513,7 +513,7 @@ interface DocumentWorkspaceProps {
   onSaveControllerChange?: (controller: DocumentSaveController | null) => void;
   /** The rich-text rail can take outside replies (again). */
   onRepliesViewReady?: () => void;
-  /** The mode to start in; suggesting when the document has none saved. */
+  /** The mode to start in; editing when the document has none saved. */
   initialInteractionMode?: DocumentInteractionMode | null;
   /** The reviewer picked a mode. */
   onInteractionModeChange?: (mode: DocumentInteractionMode) => void;
@@ -580,7 +580,7 @@ export function DocumentWorkspace({
   backend,
 }: DocumentWorkspaceProps) {
   const [documentInteractionMode, setDocumentInteractionMode] =
-    useState<DocumentInteractionMode>(initialInteractionMode ?? "suggesting");
+    useState<DocumentInteractionMode>(initialInteractionMode ?? "editing");
   const [saveState, setSaveState] = useState<DocumentSaveState>("saved");
   const saveStateRef = useRef(saveState);
   saveStateRef.current = saveState;

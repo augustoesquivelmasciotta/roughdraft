@@ -46,18 +46,18 @@ test.describe("actions on a page the agent edited underneath", () => {
     page: Page,
     lines: string[],
     edits: Array<[string, string]>,
-    { editing = false } = {},
+    { suggesting = false } = {},
   ) {
     const original = `${lines.join("\n")}\n`;
     filePath = writeProjectFile(projectDir, FILE, original);
     await openMarkdownFile(page, filePath);
     await expect(richTextEditor(page)).toBeVisible();
-    // Documents open in Suggesting mode, where typing is saved as a suggestion.
-    if (editing) {
+    // Documents open in Editing mode, where typing is saved as plain text.
+    if (suggesting) {
       await page.getByTestId("document-mode-trigger").click();
-      await page.getByTestId("document-mode-option-editing").click();
+      await page.getByTestId("document-mode-option-suggesting").click();
       await expect(page.getByTestId("document-mode-trigger")).toContainText(
-        "Editing",
+        "Suggesting",
       );
     }
 
@@ -239,11 +239,11 @@ test.describe("actions on a page the agent edited underneath", () => {
       expect(fileNow()).toContain("Owner: Bruno.");
     });
 
-    for (const { mode, editing, saved } of [
-      { mode: "Editing", editing: true, saved: "on Thursday" },
+    for (const { mode, suggesting, saved } of [
+      { mode: "Editing", suggesting: false, saved: "on Thursday" },
       {
         mode: "Suggesting",
-        editing: false,
+        suggesting: true,
         saved: "{~~on Friday~>on Thursday~~}",
       },
     ]) {
@@ -263,7 +263,7 @@ test.describe("actions on a page the agent edited underneath", () => {
             ["provided by the venue", "not included"],
             ["Owner: Ana.", "Owner: Bruno."],
           ],
-          { editing },
+          { suggesting },
         );
 
         await typeOver(page, "on Friday", "on Thursday");
@@ -332,7 +332,6 @@ test.describe("actions on a page the agent edited underneath", () => {
           ["the printed notes", "a charged laptop"],
           ["Owner: Ana.", "Owner: Bruno."],
         ],
-        { editing: true },
       );
 
       await typeOver(page, "Friday", "Monday");
@@ -417,7 +416,7 @@ test.describe("actions on a page the agent edited underneath", () => {
   test("keeps words typed while an earlier save was on its way", async ({
     page,
   }) => {
-    await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+    await openThenAgentEdits(page, PLAN, PLAN_EDITS);
     const save = await holdNext(page, "PUT");
     await typeOver(page, "stays", "moved");
     await save.reached;
@@ -435,7 +434,7 @@ test.describe("actions on a page the agent edited underneath", () => {
   test("keeps words typed while a conflict was being resolved", async ({
     page,
   }) => {
-    await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+    await openThenAgentEdits(page, PLAN, PLAN_EDITS);
     await typeOver(page, "Friday", "Monday");
     await expect(fileConflictNotice(page)).toBeVisible();
 
@@ -457,7 +456,7 @@ test.describe("actions on a page the agent edited underneath", () => {
     test(`keeps both sides when ${button} a file that was deleted and written again`, async ({
       page,
     }) => {
-      await openThenAgentEdits(page, PLAN, PLAN_EDITS, { editing: true });
+      await openThenAgentEdits(page, PLAN, PLAN_EDITS);
       fs.rmSync(filePath);
       await expect(fileConflictNotice(page)).toBeVisible();
       await typeOver(page, "stays", "moved");

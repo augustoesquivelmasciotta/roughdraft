@@ -256,10 +256,9 @@ test.describe("tab window, change highlighting and live comments", () => {
       .toContain("Edited by the reviewer.");
     const saved = readProjectFile(projectDir, relativePath);
     expect(saved).not.toMatch(/change-block|change-word|rd-change|data-change/);
-    // The reviewer's own edit is the only review mark: one suggestion, and
-    // no comment or highlight for the agent's changes.
-    expect(saved.match(/\{\+\+/g)).toHaveLength(1);
-    expect(saved).not.toMatch(/\{(?:==|--|~~|>>)/);
+    // The reviewer's own edit is plain text, and the agent's changes get no
+    // comment or highlight: no review mark at all.
+    expect(saved).not.toMatch(/\{(?:==|\+\+|--|~~|>>)/);
     expect(saved).toContain("A brand new fourth paragraph was added");
   });
 
@@ -485,17 +484,17 @@ test.describe("tab window, change highlighting and live comments", () => {
 
     await openMarkdownFile(page, filePath);
     const trigger = page.getByTestId("document-mode-trigger");
-    await expect(trigger).toContainText("Suggesting");
-    await trigger.click();
-    await page.getByTestId("document-mode-option-editing").click();
     await expect(trigger).toContainText("Editing");
+    await trigger.click();
+    await page.getByTestId("document-mode-option-suggesting").click();
+    await expect(trigger).toContainText("Suggesting");
 
     await page.reload();
-    await expect(trigger).toContainText("Editing");
+    await expect(trigger).toContainText("Suggesting");
 
     // Each document keeps its own.
     await openMarkdownFile(page, other);
-    await expect(trigger).toContainText("Suggesting");
+    await expect(trigger).toContainText("Editing");
   });
 
   test("an agent write while the user types leaves the text and the draft alone, and the save keeps both", async ({

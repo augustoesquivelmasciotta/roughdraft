@@ -101,6 +101,11 @@ export interface DocumentSaveController {
    */
   applyPendingReviewDecisions: () => void;
   /**
+   * Puts these suggestions into the text, outside the undo history. Returns
+   * the ids it did; none in code view.
+   */
+  acceptSuggestions: (ids: string[]) => string[];
+  /**
    * Takes in what an outside write left on disk: its agent replies join the
    * rail at once. Returns the disk text in the page's ids, and the replies
    * shown, which the caller adds to its merge base.
@@ -203,6 +208,9 @@ interface RichTextEditorSurfaceProps {
     SetStateAction<Required<PendingReviewDecisions>>
   >;
   onApplyPendingReviewDecisionsChange: (apply: (() => void) | null) => void;
+  onAcceptSuggestionsChange: (
+    accept: DocumentSaveController["acceptSuggestions"] | null,
+  ) => void;
 }
 
 interface CodeEditorSurfaceProps {
@@ -843,6 +851,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
   pendingReviewDecisions,
   onPendingReviewDecisionsChange,
   onApplyPendingReviewDecisionsChange,
+  onAcceptSuggestionsChange,
 }: RichTextEditorSurfaceProps) {
   const editorRef = useRef<Editor | null>(null);
   const criticChangeFrameRef = useRef<number | null>(null);
@@ -2114,34 +2123,37 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     [onPendingReviewDecisionsChange],
   );
 
-  const applyPendingReviewDecisions = useCallback(() => {
-    const currentEditor = editorRef.current;
-    const rootIds = getApprovedThreadRootIds(
-      pendingReviewDecisions.approvedCommentIds,
-      commentsRef.current,
-    );
-    const presentChangeIds = new Set<string>();
-    currentEditor?.state.doc.descendants((node) => {
-      for (const mark of node.marks) {
-        if (mark.type.name === "criticChange") {
-          presentChangeIds.add(mark.attrs.changeId as string);
+  /**
+   * Decides on suggestion marks in the editor and takes their reply threads
+   * out of `comments`. Returns the ids that were in the document.
+   */
+  const applyChangeDecisions = useCallback(
+    (
+      changeDecisions: readonly CriticChangeDecision[],
+      comments: Map<string, CriticComment>,
+      { undoable = true }: { undoable?: boolean } = {},
+    ): string[] => {
+      const currentEditor = editorRef.current;
+      if (!currentEditor) return [];
+      const presentChangeIds = new Set<string>();
+      currentEditor.state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "criticChange") {
+            presentChangeIds.add(mark.attrs.changeId as string);
+          }
         }
-      }
-    });
-    const decisions = pendingReviewDecisions.changeDecisions.filter(
-      (decision) => presentChangeIds.has(decision.changeId),
-    );
-    onPendingReviewDecisionsChange(EMPTY_PENDING_REVIEW_DECISIONS);
-    if (rootIds.length === 0 && decisions.length === 0) return;
+      });
+      const decisions = changeDecisions.filter((decision) =>
+        presentChangeIds.has(decision.changeId),
+      );
+      if (decisions.length === 0) return [];
 
-    const nextComments = new Map(commentsRef.current);
-
-    if (currentEditor && decisions.length > 0) {
       // A decided mark leaves plain prose and takes its reply thread along.
       const removedCommentIds = decisions.flatMap((decision) =>
-        getSuggestionThreadCommentIds(decision.changeId, commentsRef.current),
+        getSuggestionThreadCommentIds(decision.changeId, comments),
       );
       const chain = currentEditor.chain();
+      if (!undoable) chain.setMeta("addToHistory", false);
       for (const decision of decisions) {
         if (decision.action === "accept") {
           chain.acceptCriticChange(decision.changeId);
@@ -2153,7 +2165,7 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       }
       for (const commentId of removedCommentIds) {
         chain.removeCommentId(commentId);
-        nextComments.delete(commentId);
+        comments.delete(commentId);
       }
       chain.run();
 
@@ -2166,7 +2178,45 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
       setHoveredChangeId((current) =>
         current && decidedIds.has(current) ? null : current,
       );
-    }
+      return [...decidedIds];
+    },
+    [],
+  );
+
+  const acceptSuggestions = useCallback(
+    (ids: string[]) => {
+      const nextComments = new Map(commentsRef.current);
+      const accepted = applyChangeDecisions(
+        ids.map((changeId) => ({ changeId, action: "accept" })),
+        nextComments,
+        { undoable: false },
+      );
+      if (accepted.length === 0) return accepted;
+      commentsRef.current = nextComments;
+      setComments(nextComments);
+      emitMarkdownChange(editorRef.current?.getJSON(), nextComments);
+      refreshCriticChanges();
+      return accepted;
+    },
+    [applyChangeDecisions, emitMarkdownChange, refreshCriticChanges],
+  );
+
+  useEffect(() => {
+    onAcceptSuggestionsChange(acceptSuggestions);
+    return () => onAcceptSuggestionsChange(null);
+  }, [acceptSuggestions, onAcceptSuggestionsChange]);
+
+  const applyPendingReviewDecisions = useCallback(() => {
+    const rootIds = getApprovedThreadRootIds(
+      pendingReviewDecisions.approvedCommentIds,
+      commentsRef.current,
+    );
+    const { changeDecisions } = pendingReviewDecisions;
+    onPendingReviewDecisionsChange(EMPTY_PENDING_REVIEW_DECISIONS);
+
+    const nextComments = new Map(commentsRef.current);
+    const decidedIds = applyChangeDecisions(changeDecisions, nextComments);
+    if (rootIds.length === 0 && decidedIds.length === 0) return;
 
     // Approve is the quick path to Resolve: the same status, written for
     // every approved thread in one change.
@@ -2176,9 +2226,10 @@ const RichTextEditorSurface = memo(function RichTextEditorSurface({
     }
     commentsRef.current = nextComments;
     setComments(nextComments);
-    emitMarkdownChange(currentEditor?.getJSON(), nextComments);
-    if (decisions.length > 0) refreshCriticChanges();
+    emitMarkdownChange(editorRef.current?.getJSON(), nextComments);
+    if (decidedIds.length > 0) refreshCriticChanges();
   }, [
+    applyChangeDecisions,
     emitMarkdownChange,
     onPendingReviewDecisionsChange,
     pendingReviewDecisions,
@@ -2919,6 +2970,15 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
     },
     [],
   );
+  const acceptSuggestionsRef = useRef<
+    DocumentSaveController["acceptSuggestions"] | null
+  >(null);
+  const handleAcceptSuggestionsChange = useCallback(
+    (accept: DocumentSaveController["acceptSuggestions"] | null) => {
+      acceptSuggestionsRef.current = accept;
+    },
+    [],
+  );
 
   const reportDirtyState = useCallback(
     (isDirty: boolean) => {
@@ -3142,6 +3202,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
     onSaveControllerChange?.({
       flushSave,
       applyPendingReviewDecisions,
+      acceptSuggestions: (ids) => acceptSuggestionsRef.current?.(ids) ?? [],
       applyOutsideReplies,
     });
     return () => onSaveControllerChange?.(null);
@@ -3286,6 +3347,7 @@ const PageCardEditorSurface = memo(function PageCardEditorSurface({
       onApplyPendingReviewDecisionsChange={
         handleApplyPendingReviewDecisionsChange
       }
+      onAcceptSuggestionsChange={handleAcceptSuggestionsChange}
     />
   );
 });

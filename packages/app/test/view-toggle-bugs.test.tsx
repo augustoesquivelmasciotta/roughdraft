@@ -804,6 +804,7 @@ describe("interaction mode preserved across view toggle (issue 3 fix)", () => {
             onDocumentLocalContentChange={() => {}}
             documentDiskChangeState="clean"
             documentForceResetKey={null}
+            initialInteractionMode="suggesting"
             onReloadDocumentFromDisk={() => {}}
             onKeepEditingWithoutAutosave={() => {}}
             onOverwriteDocumentOnDisk={() => {}}
@@ -814,7 +815,7 @@ describe("interaction mode preserved across view toggle (issue 3 fix)", () => {
       });
     };
 
-    // Mount with rich-text -> mode is "Suggesting" by default
+    // Mount with rich-text in a mode that is not the default one
     await renderWorkspace("rich-text");
     expect(
       getByTestId(container, "document-mode-trigger").textContent,

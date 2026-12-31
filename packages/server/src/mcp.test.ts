@@ -558,6 +558,23 @@ describe("mcp", () => {
         ]);
       });
 
+      it("lists the user's own edits with byUser", async () => {
+        const edits = [
+          { kind: "added", oldText: "", newText: "Mine.", at: "x", round: 1 },
+        ];
+        const { urls, fetchImpl } = baselineFetch(200, { edits });
+
+        expect(
+          await callTool(
+            "roughdraft_get_changes",
+            { path: documentPath, byUser: true },
+            env(),
+            fetchImpl,
+          ),
+        ).toEqual({ documentPath, edits });
+        expect(urls[0]?.pathname).toBe("/api/hand-edits");
+      });
+
       it("asks for what the page colors by default and fails with the server's reason when there is no baseline", async () => {
         const { urls, fetchImpl } = baselineFetch(404, {
           error: "No baseline for nope",
